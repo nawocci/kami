@@ -4,22 +4,25 @@ import (
 	"flag"
 	"log"
 	"net/http"
+	"time"
 )
 
 func main() {
 	addr := flag.String("addr", ":8080", "listen address")
+	data := flag.String("data", "./data", "storage directory")
 	flag.Parse()
 
-	mux := http.NewServeMux()
+	st, err := OpenStore(*data)
+	if err != nil {
+		log.Fatal(err)
+	}
 
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("kami\n"))
-	})
-
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("ok\n"))
-	})
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           NewServer(st).Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 
 	log.Printf("listening on %s", *addr)
-	log.Fatal(http.ListenAndServe(*addr, mux))
+	log.Fatal(srv.ListenAndServe())
 }
