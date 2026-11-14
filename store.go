@@ -8,7 +8,11 @@ import (
 	"path/filepath"
 )
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound = errors.New("not found")
+	ErrEmpty    = errors.New("empty body")
+	ErrTooLarge = errors.New("too large")
+)
 
 // base58: no 0, O, I or l, so ids survive being read off a screen and retyped
 const (
@@ -28,8 +32,10 @@ func OpenStore(root string) (*Store, error) {
 	return &Store{dir: dir}, nil
 }
 
-// Put streams the body to disk under a fresh id.
-func (s *Store) Put(r io.Reader) (string, int64, error) {
+// Put streams the body to disk under a fresh id, refusing anything over max
+// bytes. Reading one byte past the limit is how we tell "too large" apart from
+// "exactly at the limit".
+func (s *Store) Put(r io.Reader, max int64) (string, int64, error) {
 	id := randString(idLen)
 	path := filepath.Join(s.dir, id)
 
@@ -37,13 +43,21 @@ func (s *Store) Put(r io.Reader) (string, int64, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	n, err := io.Copy(f, r)
+	n, err := io.Copy(f, io.LimitReader(r, max+1))
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		os.Remove(path)
 		return "", 0, err
+	}
+	switch {
+	case n == 0:
+		os.Remove(path)
+		return "", 0, ErrEmpty
+	case n > max:
+		os.Remove(path)
+		return "", 0, ErrTooLarge
 	}
 	return id, n, nil
 }
