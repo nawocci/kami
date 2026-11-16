@@ -1,9 +1,13 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 )
 
@@ -18,6 +22,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer st.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go st.Janitor(ctx)
 
 	srv := &http.Server{
 		Addr:              *addr,

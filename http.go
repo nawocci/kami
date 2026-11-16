@@ -2,8 +2,11 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -37,6 +40,12 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
+	ttl, err := parseTTL(r.URL.Query().Get("expire"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	// curl -T sends PUT, curl --data-binary sends POST. Treat PUT as a file
 	// upload so binaries are not capped at the paste limit.
 	limit := s.maxText
@@ -47,39 +56,49 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, limit+1)
 	defer r.Body.Close()
 
-	id, _, err := s.store.Put(r.Body, limit)
-	switch {
-	case errors.Is(err, ErrEmpty):
-		http.Error(w, "empty body: nothing to store", http.StatusBadRequest)
-		return
-	case errors.Is(err, ErrTooLarge):
-		http.Error(w, "too large", http.StatusRequestEntityTooLarge)
-		return
-	case err != nil:
-		http.Error(w, "store: "+err.Error(), http.StatusInternalServerError)
+	f, err := s.store.Put(r.Context(), r.Body, PutOptions{MaxSize: limit, TTL: ttl})
+	if err != nil {
+		s.storeError(w, r, err)
 		return
 	}
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusCreated)
-	io.WriteString(w, s.baseURL(r)+"/"+id+"\n")
+	io.WriteString(w, s.baseURL(r)+"/"+f.ID+"\n")
 }
 
 func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
-	f, err := s.store.Open(r.PathValue("id"))
-	if errors.Is(err, ErrNotFound) {
-		http.Error(w, "no such paste", http.StatusNotFound)
-		return
-	}
+	f, err := s.store.Get(r.Context(), r.PathValue("id"))
 	if err != nil {
-		http.Error(w, "store: "+err.Error(), http.StatusInternalServerError)
+		s.storeError(w, r, err)
 		return
 	}
-	defer f.Close()
+
+	blob, err := s.store.OpenBlob(f)
+	if err != nil {
+		s.storeError(w, r, err)
+		return
+	}
+	defer blob.Close()
 
 	// ServeContent gives us Range, ETag and If-None-Match for free, and hands
 	// the *os.File to sendfile.
-	http.ServeContent(w, r, "", time.Time{}, f)
+	http.ServeContent(w, r, "", f.Created, blob)
+}
+
+func (s *Server) storeError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, ErrNotFound):
+		http.Error(w, "no such paste", http.StatusNotFound)
+	case errors.Is(err, ErrExpired):
+		http.Error(w, "this paste has expired", http.StatusGone)
+	case errors.Is(err, ErrEmpty):
+		http.Error(w, "empty body: nothing to store", http.StatusBadRequest)
+	case errors.Is(err, ErrTooLarge):
+		http.Error(w, "too large", http.StatusRequestEntityTooLarge)
+	default:
+		http.Error(w, "store: "+err.Error(), http.StatusInternalServerError)
+	}
 }
 
 func (s *Server) baseURL(r *http.Request) string {
@@ -88,4 +107,47 @@ func (s *Server) baseURL(r *http.Request) string {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host
+}
+
+const maxTTL = 365 * 24 * time.Hour
+
+// parseTTL accepts the names the UI offers plus anything Go's duration parser
+// understands, and a short "30d" form for the common day count.
+func parseTTL(v string) (time.Duration, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "never", "0", "perm", "permanent", "forever", "none":
+		return 0, nil
+	case "hour", "1hour":
+		return time.Hour, nil
+	case "day":
+		return 24 * time.Hour, nil
+	case "week":
+		return 7 * 24 * time.Hour, nil
+	case "month":
+		return 30 * 24 * time.Hour, nil
+	}
+
+	d, err := time.ParseDuration(v)
+	if err == nil {
+		if d < 0 {
+			return 0, errors.New("expire must be positive")
+		}
+		if d > maxTTL {
+			return maxTTL, nil
+		}
+		return d, nil
+	}
+
+	// 1d / 30d / 2w, which time.ParseDuration does not understand.
+	if n := len(v); n > 1 {
+		if mult, ok := map[byte]time.Duration{'d': 24 * time.Hour, 'w': 7 * 24 * time.Hour}[v[n-1]]; ok {
+			if x, err := strconv.Atoi(v[:n-1]); err == nil && x > 0 {
+				if d := time.Duration(x) * mult; d <= maxTTL {
+					return d, nil
+				}
+				return maxTTL, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("bad expire value %q (use 1h, 1d, 1w, 30d, 90m or never)", v)
 }
