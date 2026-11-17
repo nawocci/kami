@@ -30,6 +30,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("POST /{$}", s.handleCreate)
 	mux.HandleFunc("PUT /{$}", s.handleCreate)
+	// `curl -T photo.jpg $HOST` appends the basename to the URL, so the
+	// upload arrives as PUT /photo.jpg. Take the last segment as the name.
+	mux.HandleFunc("PUT /{name}", s.handleCreate)
+	mux.HandleFunc("PUT /{dir}/{name}", s.handleCreate)
 	mux.HandleFunc("GET /{id}", s.handleView)
 
 	return mux

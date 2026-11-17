@@ -3,12 +3,15 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -29,6 +32,7 @@ const (
 
 type File struct {
 	ID        string
+	SHA256    string
 	Size      int64
 	Created   time.Time
 	ExpiresAt time.Time // zero value means permanent
@@ -42,14 +46,26 @@ type PutOptions struct {
 }
 
 type Store struct {
-	db  *sql.DB
-	dir string
+	db    *sql.DB
+	root  string
+	blobs string
+	tmp   string
+
+	// wmu serialises writes: sqlite has one writer and modernc surfaces
+	// contention as SQLITE_BUSY rather than queueing it politely.
+	wmu sync.Mutex
 }
 
 func OpenStore(root string) (*Store, error) {
-	dir := filepath.Join(root, "data")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
+	s := &Store{
+		root:  root,
+		blobs: filepath.Join(root, "blobs"),
+		tmp:   filepath.Join(root, "tmp"),
+	}
+	for _, d := range []string{s.blobs, s.tmp} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return nil, err
+		}
 	}
 
 	dsn := "file:" + filepath.Join(root, "kami.db") +
@@ -61,54 +77,88 @@ func OpenStore(root string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
+	s.db = db
 
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db, dir: dir}, nil
+
+	// Leftovers from a crash mid-upload.
+	if ents, err := os.ReadDir(s.tmp); err == nil {
+		for _, e := range ents {
+			os.Remove(filepath.Join(s.tmp, e.Name()))
+		}
+	}
+	return s, nil
 }
 
 const schema = `
+CREATE TABLE IF NOT EXISTS blobs (
+	sha256 TEXT PRIMARY KEY,
+	size   INTEGER NOT NULL,
+	refs   INTEGER NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS files (
 	id         TEXT PRIMARY KEY,
+	sha256     TEXT NOT NULL,
 	size       INTEGER NOT NULL,
 	created    INTEGER NOT NULL,
 	expires_at INTEGER          -- unix milliseconds; NULL = permanent
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS files_expires ON files(expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS files_sha ON files(sha256);
 `
 
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) path(id string) string { return filepath.Join(s.dir, id) }
+// BlobPath fans out two levels so a directory never holds more than ~65k
+// entries no matter how many uploads pile up.
+func (s *Store) BlobPath(sha string) string {
+	if len(sha) < 2 {
+		return filepath.Join(s.blobs, sha)
+	}
+	return filepath.Join(s.blobs, sha[:2], sha)
+}
+
+func (s *Store) OpenBlob(f *File) (*os.File, error) {
+	return os.Open(s.BlobPath(f.SHA256))
+}
 
 func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, error) {
-	id := randString(idLen)
-	path := s.path(id)
-
-	f, err := os.Create(path)
+	tmp, err := os.CreateTemp(s.tmp, "up-*")
 	if err != nil {
 		return nil, err
 	}
-	n, err := io.Copy(f, io.LimitReader(r, o.MaxSize+1))
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
+	tmpPath := tmp.Name()
+	moved := false
+	defer func() {
+		tmp.Close()
+		if !moved {
+			os.Remove(tmpPath)
+		}
+	}()
+
+	// Hash while streaming so dedup costs no second pass over the bytes.
+	h := sha256.New()
+	buf := make([]byte, 128<<10)
+	n, err := io.CopyBuffer(io.MultiWriter(tmp, h), io.LimitReader(r, o.MaxSize+1), buf)
 	if err != nil {
-		os.Remove(path)
 		return nil, err
 	}
 	switch {
 	case n == 0:
-		os.Remove(path)
 		return nil, ErrEmpty
 	case n > o.MaxSize:
-		os.Remove(path)
 		return nil, ErrTooLarge
 	}
+	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
 
+	sha := hex.EncodeToString(h.Sum(nil))
 	now := time.Now()
 	var expiresAt *int64
 	if o.TTL > 0 {
@@ -116,18 +166,59 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 		expiresAt = &e
 	}
 
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO files(id, size, created, expires_at) VALUES(?, ?, ?, ?)`,
-		id, n, now.Unix(), expiresAt); err != nil {
-		os.Remove(path)
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var refs int64
+	err = tx.QueryRowContext(ctx, `SELECT refs FROM blobs WHERE sha256 = ?`, sha).Scan(&refs)
+	switch {
+	case err == nil:
+		// Already have these exact bytes; just add a reference.
+		if _, err := tx.ExecContext(ctx, `UPDATE blobs SET refs = refs + 1 WHERE sha256 = ?`, sha); err != nil {
+			return nil, err
+		}
+	case errors.Is(err, sql.ErrNoRows):
+		blobPath := s.BlobPath(sha)
+		if err := os.MkdirAll(filepath.Dir(blobPath), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(tmpPath, blobPath); err != nil {
+			return nil, err
+		}
+		moved = true
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO blobs(sha256, size, refs) VALUES(?, ?, 1)`, sha, n); err != nil {
+			os.Remove(blobPath)
+			return nil, err
+		}
+	default:
 		return nil, err
 	}
 
-	out := &File{ID: id, Size: n, Created: now}
-	if expiresAt != nil {
-		out.ExpiresAt = time.UnixMilli(*expiresAt)
+	id := randString(idLen)
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO files(id, sha256, size, created, expires_at) VALUES(?, ?, ?, ?, ?)`,
+		id, sha, n, now.Unix(), expiresAt); err != nil {
+		return nil, err
 	}
-	return out, nil
+	if err := tx.Commit(); err != nil {
+		if moved {
+			os.Remove(s.BlobPath(sha))
+		}
+		return nil, err
+	}
+
+	f := &File{ID: id, SHA256: sha, Size: n, Created: now}
+	if expiresAt != nil {
+		f.ExpiresAt = time.UnixMilli(*expiresAt)
+	}
+	return f, nil
 }
 
 func (s *Store) Get(ctx context.Context, id string) (*File, error) {
@@ -137,8 +228,8 @@ func (s *Store) Get(ctx context.Context, id string) (*File, error) {
 		exp     sql.NullInt64
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, size, created, expires_at FROM files WHERE id = ?`, id).
-		Scan(&f.ID, &f.Size, &created, &exp)
+		`SELECT id, sha256, size, created, expires_at FROM files WHERE id = ?`, id).
+		Scan(&f.ID, &f.SHA256, &f.Size, &created, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -155,45 +246,100 @@ func (s *Store) Get(ctx context.Context, id string) (*File, error) {
 	return &f, nil
 }
 
-func (s *Store) OpenBlob(f *File) (*os.File, error) {
-	return os.Open(s.path(f.ID))
-}
-
 func (s *Store) sweep(ctx context.Context) error {
-	now := time.Now().UnixMilli()
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
 
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM files WHERE expires_at IS NOT NULL AND expires_at <= ?`, now)
+	now := time.Now().UnixMilli()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	var ids []string
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT sha256 FROM files WHERE expires_at IS NOT NULL AND expires_at <= ?`, now)
+	if err != nil {
+		return err
+	}
+	var shas []string
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var sha string
+		if err := rows.Scan(&sha); err != nil {
 			rows.Close()
 			return err
 		}
-		ids = append(ids, id)
+		shas = append(shas, sha)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if len(ids) == 0 {
+	if len(shas) == 0 {
 		return nil
 	}
 
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM files WHERE expires_at IS NOT NULL AND expires_at <= ?`, now); err != nil {
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM files WHERE expires_at IS NOT NULL AND expires_at <= ?`, now); err != nil {
 		return err
 	}
-	for _, id := range ids {
-		os.Remove(s.path(id))
+	for _, sha := range shas {
+		if _, err := tx.ExecContext(ctx, `UPDATE blobs SET refs = refs - 1 WHERE sha256 = ?`, sha); err != nil {
+			return err
+		}
 	}
-	slog.Info("swept expired", "files", len(ids))
+
+	// Anything left with no references is dead weight.
+	orphans, err := dropOrphans(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	for _, o := range orphans {
+		if err := os.Remove(s.BlobPath(o.sha)); err != nil && !os.IsNotExist(err) {
+			slog.Warn("unlink blob", "sha", o.sha, "err", err)
+		}
+	}
+	slog.Info("swept expired", "files", len(shas), "blobs", len(orphans))
 	return nil
 }
 
-// Janitor deletes expired pastes. One goroutine, no external scheduler.
+type orphan struct {
+	sha  string
+	size int64
+}
+
+func dropOrphans(ctx context.Context, tx *sql.Tx) ([]orphan, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT sha256, size FROM blobs WHERE refs <= 0`)
+	if err != nil {
+		return nil, err
+	}
+	var out []orphan
+	for rows.Next() {
+		var o orphan
+		if err := rows.Scan(&o.sha, &o.size); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, o := range out {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM blobs WHERE sha256 = ?`, o.sha); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// Janitor deletes expired pastes and their unreferenced blobs. One goroutine,
+// no external scheduler.
 func (s *Store) Janitor(ctx context.Context) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
