@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +36,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /{name}", s.handleCreate)
 	mux.HandleFunc("PUT /{dir}/{name}", s.handleCreate)
 	mux.HandleFunc("GET /{id}", s.handleView)
+	mux.HandleFunc("DELETE /{id}", s.handleDelete)
+	mux.HandleFunc("POST /{id}/delete", s.handleDelete)
 
 	return mux
 }
@@ -66,9 +69,51 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.respond(w, r, f)
+}
+
+// respond writes the url as bare text so `URL=$(curl ...)` works, unless the
+// caller asked for json. The delete token only ever leaves the server here.
+func (s *Server) respond(w http.ResponseWriter, r *http.Request, f *File) {
+	base := s.baseURL(r)
+	link := base + "/" + f.ID
+
+	if r.URL.Query().Get("meta") == "1" {
+		out := map[string]any{
+			"id":           f.ID,
+			"url":          link,
+			"size":         f.Size,
+			"created":      f.Created.UTC().Format(time.RFC3339),
+			"delete_token": f.DeleteToken,
+		}
+		if f.Permanent() {
+			out["expires_at"] = nil
+		} else {
+			out["expires_at"] = f.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		enc.Encode(out)
+		return
+	}
+
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusCreated)
-	io.WriteString(w, s.baseURL(r)+"/"+f.ID+"\n")
+	io.WriteString(w, link+"\n")
+}
+
+func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
+	token := r.URL.Query().Get("token")
+	if token == "" {
+		token = r.Header.Get("X-Delete-Token")
+	}
+	if err := s.store.Delete(r.Context(), r.PathValue("id"), token); err != nil {
+		s.storeError(w, r, err)
+		return
+	}
+	io.WriteString(w, "deleted\n")
 }
 
 func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
@@ -100,6 +145,8 @@ func (s *Server) storeError(w http.ResponseWriter, r *http.Request, err error) {
 		http.Error(w, "empty body: nothing to store", http.StatusBadRequest)
 	case errors.Is(err, ErrTooLarge):
 		http.Error(w, "too large", http.StatusRequestEntityTooLarge)
+	case errors.Is(err, ErrForbidden):
+		http.Error(w, "bad delete token", http.StatusForbidden)
 	default:
 		http.Error(w, "store: "+err.Error(), http.StatusInternalServerError)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -18,24 +19,27 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrExpired  = errors.New("expired")
-	ErrEmpty    = errors.New("empty body")
-	ErrTooLarge = errors.New("too large")
+	ErrNotFound  = errors.New("not found")
+	ErrExpired   = errors.New("expired")
+	ErrEmpty     = errors.New("empty body")
+	ErrTooLarge  = errors.New("too large")
+	ErrForbidden = errors.New("bad delete token")
 )
 
 // base58: no 0, O, I or l, so ids survive being read off a screen and retyped
 const (
 	idAlphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 	idLen      = 9 // 58^9 ~ 7.4e15, plenty
+	tokenLen   = 22
 )
 
 type File struct {
-	ID        string
-	SHA256    string
-	Size      int64
-	Created   time.Time
-	ExpiresAt time.Time // zero value means permanent
+	ID          string
+	SHA256      string
+	Size        int64
+	Created     time.Time
+	ExpiresAt   time.Time // zero value means permanent
+	DeleteToken string
 }
 
 func (f *File) Permanent() bool { return f.ExpiresAt.IsZero() }
@@ -104,8 +108,9 @@ CREATE TABLE IF NOT EXISTS files (
 	id         TEXT PRIMARY KEY,
 	sha256     TEXT NOT NULL,
 	size       INTEGER NOT NULL,
-	created    INTEGER NOT NULL,
-	expires_at INTEGER          -- unix milliseconds; NULL = permanent
+	created      INTEGER NOT NULL,
+	expires_at   INTEGER,          -- unix milliseconds; NULL = permanent
+	delete_token TEXT NOT NULL
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS files_expires ON files(expires_at) WHERE expires_at IS NOT NULL;
@@ -202,9 +207,11 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 	}
 
 	id := randString(idLen)
+	token := randString(tokenLen)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO files(id, sha256, size, created, expires_at) VALUES(?, ?, ?, ?, ?)`,
-		id, sha, n, now.Unix(), expiresAt); err != nil {
+		`INSERT INTO files(id, sha256, size, created, expires_at, delete_token)
+		 VALUES(?, ?, ?, ?, ?, ?)`,
+		id, sha, n, now.Unix(), expiresAt, token); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -214,7 +221,7 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 		return nil, err
 	}
 
-	f := &File{ID: id, SHA256: sha, Size: n, Created: now}
+	f := &File{ID: id, SHA256: sha, Size: n, Created: now, DeleteToken: token}
 	if expiresAt != nil {
 		f.ExpiresAt = time.UnixMilli(*expiresAt)
 	}
@@ -228,8 +235,8 @@ func (s *Store) Get(ctx context.Context, id string) (*File, error) {
 		exp     sql.NullInt64
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, sha256, size, created, expires_at FROM files WHERE id = ?`, id).
-		Scan(&f.ID, &f.SHA256, &f.Size, &created, &exp)
+		`SELECT id, sha256, size, created, expires_at, delete_token FROM files WHERE id = ?`, id).
+		Scan(&f.ID, &f.SHA256, &f.Size, &created, &exp, &f.DeleteToken)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -244,6 +251,52 @@ func (s *Store) Get(ctx context.Context, id string) (*File, error) {
 		}
 	}
 	return &f, nil
+}
+
+// Delete removes a paste early. The token is compared in constant time so a
+// wrong guess cannot be narrowed down by timing.
+func (s *Store) Delete(ctx context.Context, id, token string) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var sha, want string
+	err = tx.QueryRowContext(ctx, `SELECT sha256, delete_token FROM files WHERE id = ?`, id).Scan(&sha, &want)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare([]byte(want), []byte(token)) != 1 {
+		return ErrForbidden
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM files WHERE id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE blobs SET refs = refs - 1 WHERE sha256 = ?`, sha); err != nil {
+		return err
+	}
+	orphans, err := dropOrphans(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	for _, o := range orphans {
+		if err := os.Remove(s.BlobPath(o.sha)); err != nil && !os.IsNotExist(err) {
+			slog.Warn("unlink blob", "sha", o.sha, "err", err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) sweep(ctx context.Context) error {
