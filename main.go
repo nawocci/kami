@@ -16,6 +16,8 @@ func main() {
 	data := flag.String("data", "./data", "storage directory")
 	maxSize := flag.Int64("max-size", 100<<20, "max upload size in bytes")
 	maxText := flag.Int64("max-text", 1<<20, "max paste size in bytes")
+	rate := flag.Int("rate", 120, "requests per minute per ip")
+	burst := flag.Int("burst", 30, "token bucket size per ip")
 	flag.Parse()
 
 	st, err := OpenStore(*data)
@@ -31,7 +33,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           NewServer(st, *maxText, *maxSize).Handler(),
+		Handler:           NewServer(st, *maxText, *maxSize, *rate, *burst).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

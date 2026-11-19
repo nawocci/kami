@@ -13,12 +13,18 @@ import (
 
 type Server struct {
 	store   *Store
+	lim     *limiter
 	maxText int64
 	maxSize int64
 }
 
-func NewServer(st *Store, maxText, maxSize int64) *Server {
-	return &Server{store: st, maxText: maxText, maxSize: maxSize}
+func NewServer(st *Store, maxText, maxSize int64, perMin, burst int) *Server {
+	return &Server{
+		store:   st,
+		lim:     newLimiter(float64(perMin)/60, float64(burst)),
+		maxText: maxText,
+		maxSize: maxSize,
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -47,6 +53,11 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
+	if !s.lim.allow("up:" + clientIP(r)) {
+		http.Error(w, "rate limited, slow down", http.StatusTooManyRequests)
+		return
+	}
+
 	ttl, err := parseTTL(r.URL.Query().Get("expire"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -117,6 +128,11 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
+	if !s.lim.allow("get:" + clientIP(r)) {
+		http.Error(w, "rate limited, slow down", http.StatusTooManyRequests)
+		return
+	}
+
 	f, err := s.store.Get(r.Context(), r.PathValue("id"))
 	if err != nil {
 		s.storeError(w, r, err)
@@ -150,6 +166,14 @@ func (s *Server) storeError(w http.ResponseWriter, r *http.Request, err error) {
 	default:
 		http.Error(w, "store: "+err.Error(), http.StatusInternalServerError)
 	}
+}
+
+func clientIP(r *http.Request) string {
+	host := r.RemoteAddr
+	if i := strings.LastIndexByte(host, ':'); i > 0 {
+		host = host[:i]
+	}
+	return strings.Trim(host, "[]")
 }
 
 func (s *Server) baseURL(r *http.Request) string {
