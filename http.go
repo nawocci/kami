@@ -139,6 +139,12 @@ func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.serveBlob(w, r, f)
+}
+
+// serveBlob is the hot path: one open(2) then http.ServeContent, which hands
+// the file to sendfile(2) and takes care of Range and conditional requests.
+func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request, f *File) {
 	blob, err := s.store.OpenBlob(f)
 	if err != nil {
 		s.storeError(w, r, err)
@@ -146,9 +152,36 @@ func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 	}
 	defer blob.Close()
 
-	// ServeContent gives us Range, ETag and If-None-Match for free, and hands
-	// the *os.File to sendfile.
-	http.ServeContent(w, r, "", f.Created, blob)
+	h := w.Header()
+	h.Set("Content-Type", f.MIME)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("ETag", `"`+f.SHA256+`"`)
+	if f.Permanent() {
+		h.Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		h.Set("Cache-Control", "public, max-age=300")
+	}
+
+	// Anything a browser would execute on our origin gets forced to a download
+	// and sandboxed. Serving user html from the same origin as the app is how
+	// pastebins end up hosting phishing.
+	if dangerousMIME(f.MIME) {
+		h.Set("Content-Disposition", "attachment")
+		h.Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	}
+
+	http.ServeContent(w, r, f.ID, f.Created, blob)
+}
+
+func dangerousMIME(m string) bool {
+	m = strings.ToLower(strings.TrimSpace(strings.SplitN(m, ";", 2)[0]))
+	switch m {
+	case "text/html", "application/xhtml+xml", "image/svg+xml",
+		"application/xml", "text/xml", "application/javascript",
+		"text/javascript", "application/x-shockwave-flash":
+		return true
+	}
+	return false
 }
 
 func (s *Server) storeError(w http.ResponseWriter, r *http.Request, err error) {

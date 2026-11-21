@@ -10,10 +10,12 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -37,6 +39,7 @@ type File struct {
 	ID          string
 	SHA256      string
 	Size        int64
+	MIME        string
 	Created     time.Time
 	ExpiresAt   time.Time // zero value means permanent
 	DeleteToken string
@@ -46,6 +49,7 @@ func (f *File) Permanent() bool { return f.ExpiresAt.IsZero() }
 
 type PutOptions struct {
 	MaxSize int64
+	MIME    string        // hint; sniffed when empty
 	TTL     time.Duration // 0 = permanent
 }
 
@@ -108,6 +112,7 @@ CREATE TABLE IF NOT EXISTS files (
 	id         TEXT PRIMARY KEY,
 	sha256     TEXT NOT NULL,
 	size       INTEGER NOT NULL,
+	mime       TEXT NOT NULL,
 	created      INTEGER NOT NULL,
 	expires_at   INTEGER,          -- unix milliseconds; NULL = permanent
 	delete_token TEXT NOT NULL
@@ -164,6 +169,11 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 	}
 
 	sha := hex.EncodeToString(h.Sum(nil))
+	mimeType := o.MIME
+	if mimeType == "" {
+		mimeType = sniffFile(tmpPath)
+	}
+
 	now := time.Now()
 	var expiresAt *int64
 	if o.TTL > 0 {
@@ -209,9 +219,9 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 	id := randString(idLen)
 	token := randString(tokenLen)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO files(id, sha256, size, created, expires_at, delete_token)
-		 VALUES(?, ?, ?, ?, ?, ?)`,
-		id, sha, n, now.Unix(), expiresAt, token); err != nil {
+		`INSERT INTO files(id, sha256, size, mime, created, expires_at, delete_token)
+		 VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		id, sha, n, mimeType, now.Unix(), expiresAt, token); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -221,7 +231,7 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 		return nil, err
 	}
 
-	f := &File{ID: id, SHA256: sha, Size: n, Created: now, DeleteToken: token}
+	f := &File{ID: id, SHA256: sha, Size: n, MIME: mimeType, Created: now, DeleteToken: token}
 	if expiresAt != nil {
 		f.ExpiresAt = time.UnixMilli(*expiresAt)
 	}
@@ -235,8 +245,8 @@ func (s *Store) Get(ctx context.Context, id string) (*File, error) {
 		exp     sql.NullInt64
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, sha256, size, created, expires_at, delete_token FROM files WHERE id = ?`, id).
-		Scan(&f.ID, &f.SHA256, &f.Size, &created, &exp, &f.DeleteToken)
+		`SELECT id, sha256, size, mime, created, expires_at, delete_token FROM files WHERE id = ?`, id).
+		Scan(&f.ID, &f.SHA256, &f.Size, &f.MIME, &created, &exp, &f.DeleteToken)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -406,6 +416,27 @@ func (s *Store) Janitor(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// sniffFile guesses the type from the first bytes, and treats valid utf-8 as
+// text even when DetectContentType says octet-stream, which it does for
+// anything with an accent or a CJK character in it.
+func sniffFile(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return "application/octet-stream"
+	}
+	defer f.Close()
+
+	head := make([]byte, 512)
+	n, _ := io.ReadFull(f, head)
+	head = head[:n]
+
+	ct := http.DetectContentType(head)
+	if ct == "application/octet-stream" && utf8.Valid(head) {
+		ct = "text/plain; charset=utf-8"
+	}
+	return ct
 }
 
 func randString(n int) string {
