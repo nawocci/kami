@@ -40,6 +40,7 @@ type File struct {
 	SHA256      string
 	Size        int64
 	MIME        string
+	Name        string
 	Created     time.Time
 	ExpiresAt   time.Time // zero value means permanent
 	DeleteToken string
@@ -49,7 +50,8 @@ func (f *File) Permanent() bool { return f.ExpiresAt.IsZero() }
 
 type PutOptions struct {
 	MaxSize int64
-	MIME    string        // hint; sniffed when empty
+	MIME    string // hint; sniffed when empty
+	Name    string
 	TTL     time.Duration // 0 = permanent
 }
 
@@ -113,6 +115,7 @@ CREATE TABLE IF NOT EXISTS files (
 	sha256     TEXT NOT NULL,
 	size       INTEGER NOT NULL,
 	mime       TEXT NOT NULL,
+	name       TEXT NOT NULL DEFAULT '',
 	created      INTEGER NOT NULL,
 	expires_at   INTEGER,          -- unix milliseconds; NULL = permanent
 	delete_token TEXT NOT NULL
@@ -219,9 +222,9 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 	id := randString(idLen)
 	token := randString(tokenLen)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO files(id, sha256, size, mime, created, expires_at, delete_token)
-		 VALUES(?, ?, ?, ?, ?, ?, ?)`,
-		id, sha, n, mimeType, now.Unix(), expiresAt, token); err != nil {
+		`INSERT INTO files(id, sha256, size, mime, name, created, expires_at, delete_token)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, sha, n, mimeType, o.Name, now.Unix(), expiresAt, token); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -231,7 +234,10 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 		return nil, err
 	}
 
-	f := &File{ID: id, SHA256: sha, Size: n, MIME: mimeType, Created: now, DeleteToken: token}
+	f := &File{
+		ID: id, SHA256: sha, Size: n, MIME: mimeType, Name: o.Name,
+		Created: now, DeleteToken: token,
+	}
 	if expiresAt != nil {
 		f.ExpiresAt = time.UnixMilli(*expiresAt)
 	}
@@ -245,8 +251,9 @@ func (s *Store) Get(ctx context.Context, id string) (*File, error) {
 		exp     sql.NullInt64
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, sha256, size, mime, created, expires_at, delete_token FROM files WHERE id = ?`, id).
-		Scan(&f.ID, &f.SHA256, &f.Size, &f.MIME, &created, &exp, &f.DeleteToken)
+		`SELECT id, sha256, size, mime, name, created, expires_at, delete_token
+		 FROM files WHERE id = ?`, id).
+		Scan(&f.ID, &f.SHA256, &f.Size, &f.MIME, &f.Name, &created, &exp, &f.DeleteToken)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

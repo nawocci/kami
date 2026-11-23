@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +45,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /{name}", s.handleCreate)
 	mux.HandleFunc("PUT /{dir}/{name}", s.handleCreate)
 	mux.HandleFunc("GET /{id}", s.handleView)
+	mux.HandleFunc("GET /{id}/{name}", s.handleView)
 	mux.HandleFunc("DELETE /{id}", s.handleDelete)
 	mux.HandleFunc("POST /{id}/delete", s.handleDelete)
 
@@ -71,10 +75,15 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		limit = s.maxSize
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, limit+1)
+	r.Body = http.MaxBytesReader(w, r.Body, s.maxSize+1)
 	defer r.Body.Close()
 
-	f, err := s.store.Put(r.Context(), r.Body, PutOptions{MaxSize: limit, TTL: ttl})
+	var f *File
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err == nil && mt == "multipart/form-data" {
+		f, err = s.createMultipart(r, ttl)
+	} else {
+		f, err = s.store.Put(r.Context(), r.Body, PutOptions{MaxSize: limit, TTL: ttl})
+	}
 	if err != nil {
 		s.storeError(w, r, err)
 		return
@@ -88,6 +97,9 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 func (s *Server) respond(w http.ResponseWriter, r *http.Request, f *File) {
 	base := s.baseURL(r)
 	link := base + "/" + f.ID
+	if f.Name != "" {
+		link += "/" + url.PathEscape(f.Name)
+	}
 
 	if r.URL.Query().Get("meta") == "1" {
 		out := map[string]any{
@@ -125,6 +137,47 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	io.WriteString(w, "deleted\n")
+}
+
+// createMultipart picks the first part that looks like a file. Browsers and
+// `curl -F` both send one, so the filename comes for free.
+func (s *Server) createMultipart(r *http.Request, ttl time.Duration) (*File, error) {
+	mr, err := r.MultipartReader()
+	if err != nil {
+		return nil, fmt.Errorf("bad multipart body")
+	}
+	for {
+		p, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			return nil, ErrEmpty
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		if fn := p.FileName(); fn != "" {
+			name := sanitizeName(fn)
+			var hint string
+			if name != "" {
+				hint = mime.TypeByExtension(filepath.Ext(name))
+			}
+			f, err := s.store.Put(r.Context(), p, PutOptions{
+				MaxSize: s.maxSize, MIME: hint, Name: name, TTL: ttl,
+			})
+			p.Close()
+			return f, err
+		}
+
+		switch p.FormName() {
+		case "text", "content", "c", "paste":
+			f, err := s.store.Put(r.Context(), p, PutOptions{
+				MaxSize: s.maxText, MIME: "text/plain; charset=utf-8", TTL: ttl,
+			})
+			p.Close()
+			return f, err
+		}
+		p.Close()
+	}
 }
 
 func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
@@ -165,12 +218,59 @@ func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request, f *File) {
 	// Anything a browser would execute on our origin gets forced to a download
 	// and sandboxed. Serving user html from the same origin as the app is how
 	// pastebins end up hosting phishing.
+	disp := "inline"
 	if dangerousMIME(f.MIME) {
-		h.Set("Content-Disposition", "attachment")
+		disp = "attachment"
 		h.Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	}
 
-	http.ServeContent(w, r, f.ID, f.Created, blob)
+	name := f.Name
+	if name == "" {
+		name = f.ID
+	}
+	h.Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"; filename*=UTF-8''%s`,
+		disp, asciiName(name), url.PathEscape(name)))
+
+	http.ServeContent(w, r, name, f.Created, blob)
+}
+
+func sanitizeName(n string) string {
+	n = strings.TrimSpace(strings.ReplaceAll(n, "\\", "/"))
+	if n == "" {
+		return ""
+	}
+	n = filepath.Base(n)
+	if n == "." || n == ".." || n == "/" {
+		return ""
+	}
+	n = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, n)
+	n = strings.TrimLeft(n, ".")
+	if rs := []rune(n); len(rs) > 96 {
+		n = string(rs[:96])
+	}
+	return n
+}
+
+// asciiName keeps the plain filename= parameter safe; the real name goes in
+// filename*= for clients that understand it.
+func asciiName(n string) string {
+	var b strings.Builder
+	for _, r := range n {
+		if r < 0x20 || r > 0x7e || r == '"' || r == '\\' {
+			b.WriteByte('_')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	if b.Len() == 0 {
+		return "file"
+	}
+	return b.String()
 }
 
 func dangerousMIME(m string) bool {
