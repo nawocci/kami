@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"mime"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 type Server struct {
 	store   *Store
 	lim     *limiter
+	view    *template.Template
+	errs    *template.Template
 	maxText int64
 	maxSize int64
 }
@@ -25,6 +28,8 @@ func NewServer(st *Store, maxText, maxSize int64, perMin, burst int) *Server {
 	return &Server{
 		store:   st,
 		lim:     newLimiter(float64(perMin)/60, float64(burst)),
+		view:    template.Must(template.New("view").Parse(viewPage)),
+		errs:    template.Must(template.New("err").Parse(errorPage)),
 		maxText: maxText,
 		maxSize: maxSize,
 	}
@@ -33,6 +38,10 @@ func NewServer(st *Store, maxText, maxSize int64, perMin, burst int) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
+	// Literal patterns outrank wildcards in Go's mux, so /style.css and
+	// /app.js are safe next to /{id}.
+	mux.HandleFunc("GET /style.css", s.asset("style.css", "text/css; charset=utf-8"))
+	mux.HandleFunc("GET /app.js", s.asset("app.js", "text/javascript; charset=utf-8"))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok\n")
 	})
@@ -44,27 +53,30 @@ func (s *Server) Handler() http.Handler {
 	// upload arrives as PUT /photo.jpg. Take the last segment as the name.
 	mux.HandleFunc("PUT /{name}", s.handleCreate)
 	mux.HandleFunc("PUT /{dir}/{name}", s.handleCreate)
+	mux.HandleFunc("POST /upload", s.handleCreate)
+	mux.HandleFunc("PUT /upload", s.handleCreate)
+
 	mux.HandleFunc("GET /{id}", s.handleView)
-	mux.HandleFunc("GET /{id}/{name}", s.handleView)
+	mux.HandleFunc("GET /{id}/raw", s.handleRaw)
+	mux.HandleFunc("GET /{id}/{name}", s.handleRaw)
 	mux.HandleFunc("DELETE /{id}", s.handleDelete)
 	mux.HandleFunc("POST /{id}/delete", s.handleDelete)
 
 	return mux
 }
 
-func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	io.WriteString(w, "kami\n")
-}
+// ---------------------------------------------------------------------------
+// create
 
 func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if !s.lim.allow("up:" + clientIP(r)) {
-		http.Error(w, "rate limited, slow down", http.StatusTooManyRequests)
+		s.fail(w, r, http.StatusTooManyRequests, "rate limited, slow down")
 		return
 	}
 
 	ttl, err := parseTTL(r.URL.Query().Get("expire"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		s.fail(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -78,65 +90,21 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, s.maxSize+1)
 	defer r.Body.Close()
 
-	var f *File
+	var (
+		f    *File
+		cerr error
+	)
 	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err == nil && mt == "multipart/form-data" {
-		f, err = s.createMultipart(r, ttl)
+		f, cerr = s.createMultipart(r, ttl)
 	} else {
-		f, err = s.store.Put(r.Context(), r.Body, PutOptions{MaxSize: limit, TTL: ttl})
+		f, cerr = s.store.Put(r.Context(), r.Body, PutOptions{MaxSize: limit, TTL: ttl})
 	}
-	if err != nil {
-		s.storeError(w, r, err)
+	if cerr != nil {
+		s.storeError(w, r, cerr)
 		return
 	}
 
 	s.respond(w, r, f)
-}
-
-// respond writes the url as bare text so `URL=$(curl ...)` works, unless the
-// caller asked for json. The delete token only ever leaves the server here.
-func (s *Server) respond(w http.ResponseWriter, r *http.Request, f *File) {
-	base := s.baseURL(r)
-	link := base + "/" + f.ID
-	if f.Name != "" {
-		link += "/" + url.PathEscape(f.Name)
-	}
-
-	if r.URL.Query().Get("meta") == "1" {
-		out := map[string]any{
-			"id":           f.ID,
-			"url":          link,
-			"size":         f.Size,
-			"created":      f.Created.UTC().Format(time.RFC3339),
-			"delete_token": f.DeleteToken,
-		}
-		if f.Permanent() {
-			out["expires_at"] = nil
-		} else {
-			out["expires_at"] = f.ExpiresAt.UTC().Format(time.RFC3339)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
-		enc := json.NewEncoder(w)
-		enc.SetIndent("", "  ")
-		enc.Encode(out)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.WriteHeader(http.StatusCreated)
-	io.WriteString(w, link+"\n")
-}
-
-func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
-	token := r.URL.Query().Get("token")
-	if token == "" {
-		token = r.Header.Get("X-Delete-Token")
-	}
-	if err := s.store.Delete(r.Context(), r.PathValue("id"), token); err != nil {
-		s.storeError(w, r, err)
-		return
-	}
-	io.WriteString(w, "deleted\n")
 }
 
 // createMultipart picks the first part that looks like a file. Browsers and
@@ -180,9 +148,51 @@ func (s *Server) createMultipart(r *http.Request, ttl time.Duration) (*File, err
 	}
 }
 
+// respond writes the url as bare text so `URL=$(curl ...)` works, unless the
+// caller asked for json. The delete token only ever leaves the server here.
+func (s *Server) respond(w http.ResponseWriter, r *http.Request, f *File) {
+	base := s.baseURL(r)
+	link := base + "/" + f.ID
+	if f.Name != "" {
+		link += "/" + url.PathEscape(f.Name)
+	}
+
+	q := r.URL.Query()
+	if q.Get("meta") == "1" || strings.Contains(r.Header.Get("Accept"), "application/json") {
+		out := map[string]any{
+			"id":           f.ID,
+			"url":          link,
+			"raw":          base + "/" + f.ID + "/raw",
+			"size":         f.Size,
+			"mime":         f.MIME,
+			"name":         f.Name,
+			"created":      f.Created.UTC().Format(time.RFC3339),
+			"delete_token": f.DeleteToken,
+		}
+		if f.Permanent() {
+			out["expires_at"] = nil
+		} else {
+			out["expires_at"] = f.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		enc.Encode(out)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusCreated)
+	io.WriteString(w, link+"\n")
+}
+
+// ---------------------------------------------------------------------------
+// read
+
 func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 	if !s.lim.allow("get:" + clientIP(r)) {
-		http.Error(w, "rate limited, slow down", http.StatusTooManyRequests)
+		s.fail(w, r, http.StatusTooManyRequests, "rate limited, slow down")
 		return
 	}
 
@@ -192,6 +202,52 @@ func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !wantsHTML(r) || !isTextual(f.MIME) {
+		s.serveBlob(w, r, f)
+		return
+	}
+
+	blob, err := s.store.OpenBlob(f)
+	if err != nil {
+		s.storeError(w, r, err)
+		return
+	}
+	defer blob.Close()
+
+	body, err := io.ReadAll(io.LimitReader(blob, s.maxText+1))
+	if err != nil {
+		s.storeError(w, r, err)
+		return
+	}
+	// Too big to render comfortably; hand back the bytes instead.
+	if int64(len(body)) > s.maxText {
+		s.serveBlob(w, r, f)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	s.view.Execute(w, map[string]any{
+		"ID":      f.ID,
+		"Content": string(body),
+		"Size":    humanSize(f.Size),
+		"MIME":    f.MIME,
+		"Expires": expiryLabel(f),
+		"RawURL":  "/" + f.ID + "/raw",
+	})
+}
+
+func (s *Server) handleRaw(w http.ResponseWriter, r *http.Request) {
+	if !s.lim.allow("get:" + clientIP(r)) {
+		s.fail(w, r, http.StatusTooManyRequests, "rate limited, slow down")
+		return
+	}
+	f, err := s.store.Get(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.storeError(w, r, err)
+		return
+	}
 	s.serveBlob(w, r, f)
 }
 
@@ -209,6 +265,7 @@ func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request, f *File) {
 	h.Set("Content-Type", f.MIME)
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("ETag", `"`+f.SHA256+`"`)
+	h.Set("Accept-Ranges", "bytes")
 	if f.Permanent() {
 		h.Set("Cache-Control", "public, max-age=31536000, immutable")
 	} else {
@@ -218,8 +275,12 @@ func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request, f *File) {
 	// Anything a browser would execute on our origin gets forced to a download
 	// and sandboxed. Serving user html from the same origin as the app is how
 	// pastebins end up hosting phishing.
+	q := r.URL.Query()
 	disp := "inline"
-	if dangerousMIME(f.MIME) {
+	switch {
+	case q.Get("dl") == "1":
+		disp = "attachment"
+	case dangerousMIME(f.MIME):
 		disp = "attachment"
 		h.Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	}
@@ -232,6 +293,131 @@ func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request, f *File) {
 		disp, asciiName(name), url.PathEscape(name)))
 
 	http.ServeContent(w, r, name, f.Created, blob)
+}
+
+func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
+	token := r.URL.Query().Get("token")
+	if token == "" {
+		token = r.Header.Get("X-Delete-Token")
+	}
+	if err := s.store.Delete(r.Context(), r.PathValue("id"), token); err != nil {
+		s.storeError(w, r, err)
+		return
+	}
+	io.WriteString(w, "deleted\n")
+}
+
+// ---------------------------------------------------------------------------
+// pages
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	io.WriteString(w, indexHTML)
+}
+
+func (s *Server) asset(name, ctype string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", ctype)
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		io.WriteString(w, assets[name])
+	}
+}
+
+func clientIP(r *http.Request) string {
+	host := r.RemoteAddr
+	if i := strings.LastIndexByte(host, ':'); i > 0 {
+		host = host[:i]
+	}
+	return strings.Trim(host, "[]")
+}
+
+func (s *Server) baseURL(r *http.Request) string {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}
+
+// ---------------------------------------------------------------------------
+// errors
+
+func (s *Server) storeError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, ErrNotFound):
+		s.fail(w, r, http.StatusNotFound, "no such paste")
+	case errors.Is(err, ErrExpired):
+		s.fail(w, r, http.StatusGone, "this paste has expired")
+	case errors.Is(err, ErrEmpty):
+		s.fail(w, r, http.StatusBadRequest, "empty body: nothing to store")
+	case errors.Is(err, ErrTooLarge):
+		s.fail(w, r, http.StatusRequestEntityTooLarge, "too large")
+	case errors.Is(err, ErrForbidden):
+		s.fail(w, r, http.StatusForbidden, "bad delete token")
+	default:
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			s.fail(w, r, http.StatusRequestEntityTooLarge, "too large")
+			return
+		}
+		s.fail(w, r, http.StatusInternalServerError, "internal error: "+err.Error())
+	}
+}
+
+func (s *Server) fail(w http.ResponseWriter, r *http.Request, code int, msg string) {
+	if wantsHTML(r) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(code)
+		s.errs.Execute(w, map[string]any{"Code": code, "Msg": msg})
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(code)
+	io.WriteString(w, msg+"\n")
+}
+
+// ---------------------------------------------------------------------------
+// small helpers
+
+// wantsHTML is the whole reason one url can serve both a browser and curl:
+// browsers send Accept: text/html, curl sends */*.
+func wantsHTML(r *http.Request) bool {
+	q := r.URL.Query()
+	if q.Get("raw") == "1" || q.Get("dl") == "1" {
+		return false
+	}
+	accept := r.Header.Get("Accept")
+	if strings.Contains(accept, "application/json") {
+		return false
+	}
+	return strings.Contains(accept, "text/html")
+}
+
+func isTextual(m string) bool {
+	m = strings.ToLower(strings.TrimSpace(strings.SplitN(m, ";", 2)[0]))
+	if strings.HasPrefix(m, "text/") {
+		return true
+	}
+	switch m {
+	case "application/json", "application/xml", "application/javascript",
+		"application/x-yaml", "application/yaml", "application/toml",
+		"application/x-sh":
+		return true
+	}
+	return false
+}
+
+func dangerousMIME(m string) bool {
+	m = strings.ToLower(strings.TrimSpace(strings.SplitN(m, ";", 2)[0]))
+	switch m {
+	case "text/html", "application/xhtml+xml", "image/svg+xml",
+		"application/xml", "text/xml", "application/javascript",
+		"text/javascript", "application/x-shockwave-flash":
+		return true
+	}
+	return false
 }
 
 func sanitizeName(n string) string {
@@ -273,48 +459,36 @@ func asciiName(n string) string {
 	return b.String()
 }
 
-func dangerousMIME(m string) bool {
-	m = strings.ToLower(strings.TrimSpace(strings.SplitN(m, ";", 2)[0]))
-	switch m {
-	case "text/html", "application/xhtml+xml", "image/svg+xml",
-		"application/xml", "text/xml", "application/javascript",
-		"text/javascript", "application/x-shockwave-flash":
-		return true
+func humanSize(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
 	}
-	return false
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
-func (s *Server) storeError(w http.ResponseWriter, r *http.Request, err error) {
+func expiryLabel(f *File) string {
+	if f.Permanent() {
+		return "permanent"
+	}
+	d := time.Until(f.ExpiresAt)
 	switch {
-	case errors.Is(err, ErrNotFound):
-		http.Error(w, "no such paste", http.StatusNotFound)
-	case errors.Is(err, ErrExpired):
-		http.Error(w, "this paste has expired", http.StatusGone)
-	case errors.Is(err, ErrEmpty):
-		http.Error(w, "empty body: nothing to store", http.StatusBadRequest)
-	case errors.Is(err, ErrTooLarge):
-		http.Error(w, "too large", http.StatusRequestEntityTooLarge)
-	case errors.Is(err, ErrForbidden):
-		http.Error(w, "bad delete token", http.StatusForbidden)
+	case d <= 0:
+		return "expired"
+	case d > 48*time.Hour:
+		return fmt.Sprintf("%dd left", int(d.Hours()/24))
+	case d > time.Hour:
+		return fmt.Sprintf("%dh left", int(d.Hours()))
+	case d > time.Minute:
+		return fmt.Sprintf("%dm left", int(d.Minutes()))
 	default:
-		http.Error(w, "store: "+err.Error(), http.StatusInternalServerError)
+		return "expiring"
 	}
-}
-
-func clientIP(r *http.Request) string {
-	host := r.RemoteAddr
-	if i := strings.LastIndexByte(host, ':'); i > 0 {
-		host = host[:i]
-	}
-	return strings.Trim(host, "[]")
-}
-
-func (s *Server) baseURL(r *http.Request) string {
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	return scheme + "://" + r.Host
 }
 
 const maxTTL = 365 * 24 * time.Hour
