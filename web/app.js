@@ -59,6 +59,25 @@ function busy(on) {
   $("go").disabled = on;
 }
 
+/* ---------------- custom link ---------------- */
+
+// Show the host in front of the input so it reads as a full url.
+$("prefix").textContent = (location.host || "localhost") + "/";
+
+const slugInput = $("slug");
+
+// The server is the authority on what is valid; this only stops obviously
+// wrong characters from reaching it.
+slugInput.addEventListener("input", () => {
+  const cleaned = slugInput.value.replace(/[^A-Za-z0-9_-]/g, "-");
+  if (cleaned !== slugInput.value) {
+    const pos = slugInput.selectionStart;
+    slugInput.value = cleaned;
+    slugInput.setSelectionRange(pos, pos);
+  }
+  clearFail();
+});
+
 const expiry = () => {
   const el = document.querySelector('input[name="expiry"]:checked');
   return el ? el.value : "never";
@@ -68,6 +87,8 @@ function query() {
   const p = new URLSearchParams();
   p.set("expire", expiry());
   p.set("meta", "1");
+  const slug = slugInput.value.trim();
+  if (slug) p.set("slug", slug);
   return "?" + p.toString();
 }
 
@@ -105,6 +126,7 @@ $("go").addEventListener("click", async () => {
   try {
     const data = await create();
     showResult(data);
+    slugInput.value = "";
     if (state.tab === "text") {
       $("text").value = "";
     } else {

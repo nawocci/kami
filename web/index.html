@@ -36,6 +36,12 @@
   </div>
 
   <div class="controls">
+    <div class="slug" title="Optional: choose the end of the URL yourself">
+      <span class="prefix" id="prefix">/</span>
+      <input id="slug" type="text" placeholder="custom-link" maxlength="64"
+             spellcheck="false" autocomplete="off" autocapitalize="off"
+             aria-label="custom link (optional)">
+    </div>
     <div class="seg" role="radiogroup" aria-label="expiry">
       <label><input type="radio" name="expiry" value="1h"><span>1h</span></label>
       <label><input type="radio" name="expiry" value="1d"><span>1d</span></label>
@@ -69,6 +75,7 @@
       <tr><td>&nbsp;</td><td><code>curl -F file=@photo.jpg $HOST</code></td></tr>
       <tr><td>wget</td><td><code>wget -qO- --post-file=notes.txt $HOST</code></td></tr>
       <tr><td>pipe stdin</td><td><code>cat x | curl --data-binary @- $HOST</code></td></tr>
+      <tr><td>custom link</td><td><code>?slug=my-note</code></td></tr>
       <tr><td>expires</td><td><code>?expire=1h</code> &middot; <code>1d</code> &middot; <code>1w</code> &middot; <code>30d</code> &middot; <code>never</code></td></tr>
       <tr><td>fetch raw</td><td><code>curl $HOST/&lt;id&gt;</code></td></tr>
       <tr><td>download</td><td><code>curl -OJ $HOST/&lt;id&gt;/raw</code></td></tr>

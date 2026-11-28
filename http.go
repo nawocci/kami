@@ -74,7 +74,17 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ttl, err := parseTTL(r.URL.Query().Get("expire"))
+	q := r.URL.Query()
+
+	ttl, err := parseTTL(q.Get("expire"))
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// ?slug= is the canonical name; ?id= is accepted because it is what people
+	// guess first.
+	customID, err := parseCustomID(firstNonEmpty(q.Get("slug"), q.Get("id")))
 	if err != nil {
 		s.fail(w, r, http.StatusBadRequest, err.Error())
 		return
@@ -95,21 +105,21 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		cerr error
 	)
 	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err == nil && mt == "multipart/form-data" {
-		f, cerr = s.createMultipart(r, ttl)
+		f, cerr = s.createMultipart(r, ttl, customID)
 	} else {
-		f, cerr = s.store.Put(r.Context(), r.Body, PutOptions{MaxSize: limit, TTL: ttl})
+		f, cerr = s.store.Put(r.Context(), r.Body, PutOptions{MaxSize: limit, TTL: ttl, ID: customID})
 	}
 	if cerr != nil {
 		s.storeError(w, r, cerr)
 		return
 	}
 
-	s.respond(w, r, f)
+	s.respond(w, r, f, customID != "")
 }
 
 // createMultipart picks the first part that looks like a file. Browsers and
 // `curl -F` both send one, so the filename comes for free.
-func (s *Server) createMultipart(r *http.Request, ttl time.Duration) (*File, error) {
+func (s *Server) createMultipart(r *http.Request, ttl time.Duration, customID string) (*File, error) {
 	mr, err := r.MultipartReader()
 	if err != nil {
 		return nil, fmt.Errorf("bad multipart body")
@@ -130,7 +140,7 @@ func (s *Server) createMultipart(r *http.Request, ttl time.Duration) (*File, err
 				hint = mime.TypeByExtension(filepath.Ext(name))
 			}
 			f, err := s.store.Put(r.Context(), p, PutOptions{
-				MaxSize: s.maxSize, MIME: hint, Name: name, TTL: ttl,
+				MaxSize: s.maxSize, MIME: hint, Name: name, TTL: ttl, ID: customID,
 			})
 			p.Close()
 			return f, err
@@ -139,7 +149,7 @@ func (s *Server) createMultipart(r *http.Request, ttl time.Duration) (*File, err
 		switch p.FormName() {
 		case "text", "content", "c", "paste":
 			f, err := s.store.Put(r.Context(), p, PutOptions{
-				MaxSize: s.maxText, MIME: "text/plain; charset=utf-8", TTL: ttl,
+				MaxSize: s.maxText, MIME: "text/plain; charset=utf-8", TTL: ttl, ID: customID,
 			})
 			p.Close()
 			return f, err
@@ -150,10 +160,13 @@ func (s *Server) createMultipart(r *http.Request, ttl time.Duration) (*File, err
 
 // respond writes the url as bare text so `URL=$(curl ...)` works, unless the
 // caller asked for json. The delete token only ever leaves the server here.
-func (s *Server) respond(w http.ResponseWriter, r *http.Request, f *File) {
+func (s *Server) respond(w http.ResponseWriter, r *http.Request, f *File, custom bool) {
 	base := s.baseURL(r)
 	link := base + "/" + f.ID
-	if f.Name != "" {
+	// Append the filename so `wget <url>` lands on a sensible name. A chosen
+	// link is already the url the caller asked for, so leave it alone; the
+	// filename still travels in content-disposition.
+	if f.Name != "" && !custom {
 		link += "/" + url.PathEscape(f.Name)
 	}
 
@@ -356,6 +369,10 @@ func (s *Server) storeError(w http.ResponseWriter, r *http.Request, err error) {
 		s.fail(w, r, http.StatusRequestEntityTooLarge, "too large")
 	case errors.Is(err, ErrForbidden):
 		s.fail(w, r, http.StatusForbidden, "bad delete token")
+	case errors.Is(err, ErrIDTaken):
+		s.fail(w, r, http.StatusConflict, "that link is already taken")
+	case errors.Is(err, ErrBadID):
+		s.fail(w, r, http.StatusBadRequest, err.Error())
 	default:
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
@@ -492,6 +509,61 @@ func expiryLabel(f *File) string {
 }
 
 const maxTTL = 365 * 24 * time.Hour
+
+// Custom link limits. The random default is 9 characters; a chosen one may be
+// anything from a single character to a long readable phrase.
+const (
+	minCustomID = 1
+	maxCustomID = 64
+)
+
+// reservedIDs would shadow a literal route or look like one. Dots are already
+// excluded by the charset, so style.css / app.js cannot be formed.
+var reservedIDs = map[string]bool{
+	"raw": true, "upload": true, "healthz": true, "api": true,
+	"static": true, "assets": true, "admin": true, "root": true,
+	"index": true, "delete": true, "favicon": true, "robots": true,
+	"style": true, "app": true,
+}
+
+// parseCustomID validates a user-chosen path segment. An empty input means
+// "give me a random one".
+//
+// The charset is deliberately narrow: no dots, so /<id>.<ext> stays
+// unambiguous; no slashes, so the value cannot escape its segment; nothing
+// that needs escaping in a url or in a content-disposition header.
+func parseCustomID(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	if len(raw) < minCustomID || len(raw) > maxCustomID {
+		return "", fmt.Errorf("custom link must be %d to %d characters", minCustomID, maxCustomID)
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		ok := c >= 'a' && c <= 'z' ||
+			c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' ||
+			c == '-' || c == '_'
+		if !ok {
+			return "", errors.New("custom link may only contain letters, digits, '-' and '_'")
+		}
+	}
+	if reservedIDs[strings.ToLower(raw)] {
+		return "", fmt.Errorf("%q is reserved, pick another link", raw)
+	}
+	return raw, nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
 
 // parseTTL accepts the names the UI offers plus anything Go's duration parser
 // understands, and a short "30d" form for the common day count.

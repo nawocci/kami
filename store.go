@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -26,6 +27,8 @@ var (
 	ErrEmpty     = errors.New("empty body")
 	ErrTooLarge  = errors.New("too large")
 	ErrForbidden = errors.New("bad delete token")
+	ErrBadID     = errors.New("invalid custom id")
+	ErrIDTaken   = errors.New("custom id already taken")
 )
 
 // base58: no 0, O, I or l, so ids survive being read off a screen and retyped
@@ -53,6 +56,10 @@ type PutOptions struct {
 	MIME    string // hint; sniffed when empty
 	Name    string
 	TTL     time.Duration // 0 = permanent
+	// ID requests a specific slug instead of a random one. It must already be
+	// validated; a collision returns ErrIDTaken rather than silently falling
+	// back to a random id, because the caller asked for that exact url.
+	ID string
 }
 
 type Store struct {
@@ -219,13 +226,31 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 		return nil, err
 	}
 
-	id := randString(idLen)
 	token := randString(tokenLen)
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO files(id, sha256, size, mime, name, created, expires_at, delete_token)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, sha, n, mimeType, o.Name, now.Unix(), expiresAt, token); err != nil {
-		return nil, err
+	var id string
+	for attempt := 0; ; attempt++ {
+		id = o.ID
+		if id == "" {
+			id = randString(idLen)
+		}
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO files(id, sha256, size, mime, name, created, expires_at, delete_token)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, sha, n, mimeType, o.Name, now.Unix(), expiresAt, token)
+		if err == nil {
+			break
+		}
+		if !isUniqueViolation(err) {
+			return nil, err
+		}
+		if o.ID != "" {
+			// The caller asked for this exact url. Handing back a random id
+			// would give them a link they never asked for.
+			return nil, ErrIDTaken
+		}
+		if attempt >= 8 {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		if moved {
@@ -444,6 +469,12 @@ func sniffFile(path string) string {
 		ct = "text/plain; charset=utf-8"
 	}
 	return ct
+}
+
+func isUniqueViolation(err error) bool {
+	s := err.Error()
+	return strings.Contains(s, "UNIQUE constraint failed") ||
+		strings.Contains(s, "constraint failed: UNIQUE")
 }
 
 func randString(n int) string {
