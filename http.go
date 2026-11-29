@@ -16,22 +16,20 @@ import (
 )
 
 type Server struct {
-	store   *Store
-	lim     *limiter
-	view    *template.Template
-	errs    *template.Template
-	maxText int64
-	maxSize int64
+	cfg   *Config
+	store *Store
+	lim   *limiter
+	view  *template.Template
+	errs  *template.Template
 }
 
-func NewServer(st *Store, maxText, maxSize int64, perMin, burst int) *Server {
+func NewServer(cfg *Config, st *Store) *Server {
 	return &Server{
-		store:   st,
-		lim:     newLimiter(float64(perMin)/60, float64(burst)),
-		view:    template.Must(template.New("view").Parse(viewPage)),
-		errs:    template.Must(template.New("err").Parse(errorPage)),
-		maxText: maxText,
-		maxSize: maxSize,
+		cfg:   cfg,
+		store: st,
+		lim:   newLimiter(float64(cfg.RatePerMin)/60, float64(cfg.Burst)),
+		view:  template.Must(template.New("view").Parse(viewPage)),
+		errs:  template.Must(template.New("err").Parse(errorPage)),
 	}
 }
 
@@ -43,7 +41,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /style.css", s.asset("style.css", "text/css; charset=utf-8"))
 	mux.HandleFunc("GET /app.js", s.asset("app.js", "text/javascript; charset=utf-8"))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, "ok\n")
+		fmt.Fprintf(w, "ok used=%d quota=%d\n", s.store.Used(), s.cfg.Quota)
 	})
 
 	mux.HandleFunc("GET /{$}", s.handleIndex)
@@ -92,12 +90,12 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 
 	// curl -T sends PUT, curl --data-binary sends POST. Treat PUT as a file
 	// upload so binaries are not capped at the paste limit.
-	limit := s.maxText
+	limit := s.cfg.MaxText
 	if r.Method == http.MethodPut {
-		limit = s.maxSize
+		limit = s.cfg.MaxSize
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, s.maxSize+1)
+	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxSize+1)
 	defer r.Body.Close()
 
 	var (
@@ -140,7 +138,7 @@ func (s *Server) createMultipart(r *http.Request, ttl time.Duration, customID st
 				hint = mime.TypeByExtension(filepath.Ext(name))
 			}
 			f, err := s.store.Put(r.Context(), p, PutOptions{
-				MaxSize: s.maxSize, MIME: hint, Name: name, TTL: ttl, ID: customID,
+				MaxSize: s.cfg.MaxSize, MIME: hint, Name: name, TTL: ttl, ID: customID,
 			})
 			p.Close()
 			return f, err
@@ -149,7 +147,7 @@ func (s *Server) createMultipart(r *http.Request, ttl time.Duration, customID st
 		switch p.FormName() {
 		case "text", "content", "c", "paste":
 			f, err := s.store.Put(r.Context(), p, PutOptions{
-				MaxSize: s.maxText, MIME: "text/plain; charset=utf-8", TTL: ttl, ID: customID,
+				MaxSize: s.cfg.MaxText, MIME: "text/plain; charset=utf-8", TTL: ttl, ID: customID,
 			})
 			p.Close()
 			return f, err
@@ -227,13 +225,13 @@ func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 	}
 	defer blob.Close()
 
-	body, err := io.ReadAll(io.LimitReader(blob, s.maxText+1))
+	body, err := io.ReadAll(io.LimitReader(blob, s.cfg.MaxText+1))
 	if err != nil {
 		s.storeError(w, r, err)
 		return
 	}
 	// Too big to render comfortably; hand back the bytes instead.
-	if int64(len(body)) > s.maxText {
+	if int64(len(body)) > s.cfg.MaxText {
 		s.serveBlob(w, r, f)
 		return
 	}
@@ -369,6 +367,8 @@ func (s *Server) storeError(w http.ResponseWriter, r *http.Request, err error) {
 		s.fail(w, r, http.StatusRequestEntityTooLarge, "too large")
 	case errors.Is(err, ErrForbidden):
 		s.fail(w, r, http.StatusForbidden, "bad delete token")
+	case errors.Is(err, ErrQuota):
+		s.fail(w, r, http.StatusInsufficientStorage, "storage quota reached")
 	case errors.Is(err, ErrIDTaken):
 		s.fail(w, r, http.StatusConflict, "that link is already taken")
 	case errors.Is(err, ErrBadID):

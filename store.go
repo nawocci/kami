@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -27,6 +28,7 @@ var (
 	ErrEmpty     = errors.New("empty body")
 	ErrTooLarge  = errors.New("too large")
 	ErrForbidden = errors.New("bad delete token")
+	ErrQuota     = errors.New("storage quota exceeded")
 	ErrBadID     = errors.New("invalid custom id")
 	ErrIDTaken   = errors.New("custom id already taken")
 )
@@ -67,17 +69,20 @@ type Store struct {
 	root  string
 	blobs string
 	tmp   string
+	quota int64
+	used  atomic.Int64
 
 	// wmu serialises writes: sqlite has one writer and modernc surfaces
 	// contention as SQLITE_BUSY rather than queueing it politely.
 	wmu sync.Mutex
 }
 
-func OpenStore(root string) (*Store, error) {
+func OpenStore(root string, quota int64) (*Store, error) {
 	s := &Store{
 		root:  root,
 		blobs: filepath.Join(root, "blobs"),
 		tmp:   filepath.Join(root, "tmp"),
+		quota: quota,
 	}
 	for _, d := range []string{s.blobs, s.tmp} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -100,6 +105,13 @@ func OpenStore(root string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+
+	var used sql.NullInt64
+	if err := db.QueryRow(`SELECT SUM(size) FROM blobs`).Scan(&used); err != nil {
+		db.Close()
+		return nil, err
+	}
+	s.used.Store(used.Int64)
 
 	// Leftovers from a crash mid-upload.
 	if ents, err := os.ReadDir(s.tmp); err == nil {
@@ -143,6 +155,8 @@ func (s *Store) BlobPath(sha string) string {
 	return filepath.Join(s.blobs, sha[:2], sha)
 }
 
+func (s *Store) Used() int64 { return s.used.Load() }
+
 func (s *Store) OpenBlob(f *File) (*os.File, error) {
 	return os.Open(s.BlobPath(f.SHA256))
 }
@@ -153,7 +167,7 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 		return nil, err
 	}
 	tmpPath := tmp.Name()
-	moved := false
+	moved, newBlob := false, false
 	defer func() {
 		tmp.Close()
 		if !moved {
@@ -209,6 +223,9 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 			return nil, err
 		}
 	case errors.Is(err, sql.ErrNoRows):
+		if s.used.Load()+n > s.quota {
+			return nil, ErrQuota
+		}
 		blobPath := s.BlobPath(sha)
 		if err := os.MkdirAll(filepath.Dir(blobPath), 0o755); err != nil {
 			return nil, err
@@ -216,7 +233,7 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 		if err := os.Rename(tmpPath, blobPath); err != nil {
 			return nil, err
 		}
-		moved = true
+		moved, newBlob = true, true
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO blobs(sha256, size, refs) VALUES(?, ?, 1)`, sha, n); err != nil {
 			os.Remove(blobPath)
@@ -257,6 +274,10 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 			os.Remove(s.BlobPath(sha))
 		}
 		return nil, err
+	}
+
+	if newBlob {
+		s.used.Add(n)
 	}
 
 	f := &File{
@@ -333,12 +354,19 @@ func (s *Store) Delete(ctx context.Context, id, token string) error {
 		return err
 	}
 
+	s.unlink(orphans)
+	return nil
+}
+
+// unlink deletes blob files and gives their bytes back to the quota.
+func (s *Store) unlink(orphans []orphan) {
 	for _, o := range orphans {
 		if err := os.Remove(s.BlobPath(o.sha)); err != nil && !os.IsNotExist(err) {
 			slog.Warn("unlink blob", "sha", o.sha, "err", err)
+			continue
 		}
+		s.used.Add(-o.size)
 	}
-	return nil
 }
 
 func (s *Store) sweep(ctx context.Context) error {
@@ -393,11 +421,7 @@ func (s *Store) sweep(ctx context.Context) error {
 		return err
 	}
 
-	for _, o := range orphans {
-		if err := os.Remove(s.BlobPath(o.sha)); err != nil && !os.IsNotExist(err) {
-			slog.Warn("unlink blob", "sha", o.sha, "err", err)
-		}
-	}
+	s.unlink(orphans)
 	slog.Info("swept expired", "files", len(shas), "blobs", len(orphans))
 	return nil
 }

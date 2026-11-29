@@ -11,16 +11,44 @@ import (
 	"time"
 )
 
+type Config struct {
+	Addr       string
+	DataDir    string
+	MaxSize    int64
+	MaxText    int64
+	Quota      int64
+	RatePerMin int
+	Burst      int
+}
+
+func defaultConfig() Config {
+	return Config{
+		Addr:       ":8080",
+		DataDir:    "./data",
+		MaxSize:    100 << 20,
+		MaxText:    1 << 20,
+		Quota:      20 << 30,
+		RatePerMin: 120,
+		Burst:      30,
+	}
+}
+
+func bindFlags(fs *flag.FlagSet, cfg *Config) {
+	fs.StringVar(&cfg.Addr, "addr", cfg.Addr, "listen address")
+	fs.StringVar(&cfg.DataDir, "data", cfg.DataDir, "storage directory")
+	fs.Int64Var(&cfg.MaxSize, "max-size", cfg.MaxSize, "max upload size in bytes")
+	fs.Int64Var(&cfg.MaxText, "max-text", cfg.MaxText, "max paste size in bytes")
+	fs.Int64Var(&cfg.Quota, "quota", cfg.Quota, "total blob storage budget in bytes")
+	fs.IntVar(&cfg.RatePerMin, "rate", cfg.RatePerMin, "requests per minute per ip")
+	fs.IntVar(&cfg.Burst, "burst", cfg.Burst, "token bucket size per ip")
+}
+
 func main() {
-	addr := flag.String("addr", ":8080", "listen address")
-	data := flag.String("data", "./data", "storage directory")
-	maxSize := flag.Int64("max-size", 100<<20, "max upload size in bytes")
-	maxText := flag.Int64("max-text", 1<<20, "max paste size in bytes")
-	rate := flag.Int("rate", 120, "requests per minute per ip")
-	burst := flag.Int("burst", 30, "token bucket size per ip")
+	cfg := defaultConfig()
+	bindFlags(flag.CommandLine, &cfg)
 	flag.Parse()
 
-	st, err := OpenStore(*data)
+	st, err := OpenStore(cfg.DataDir, cfg.Quota)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -32,11 +60,11 @@ func main() {
 	go st.Janitor(ctx)
 
 	srv := &http.Server{
-		Addr:              *addr,
-		Handler:           NewServer(st, *maxText, *maxSize, *rate, *burst).Handler(),
+		Addr:              cfg.Addr,
+		Handler:           NewServer(&cfg, st).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	log.Printf("listening on %s", *addr)
+	log.Printf("listening on %s", cfg.Addr)
 	log.Fatal(srv.ListenAndServe())
 }
