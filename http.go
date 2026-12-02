@@ -67,7 +67,7 @@ func (s *Server) Handler() http.Handler {
 // create
 
 func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
-	if !s.lim.allow("up:" + clientIP(r)) {
+	if !s.lim.allow("up:" + s.clientIP(r)) {
 		s.fail(w, r, http.StatusTooManyRequests, "rate limited, slow down")
 		return
 	}
@@ -202,7 +202,7 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, f *File, custom
 // read
 
 func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
-	if !s.lim.allow("get:" + clientIP(r)) {
+	if !s.lim.allow("get:" + s.clientIP(r)) {
 		s.fail(w, r, http.StatusTooManyRequests, "rate limited, slow down")
 		return
 	}
@@ -250,7 +250,7 @@ func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRaw(w http.ResponseWriter, r *http.Request) {
-	if !s.lim.allow("get:" + clientIP(r)) {
+	if !s.lim.allow("get:" + s.clientIP(r)) {
 		s.fail(w, r, http.StatusTooManyRequests, "rate limited, slow down")
 		return
 	}
@@ -336,7 +336,19 @@ func (s *Server) asset(name, ctype string) http.HandlerFunc {
 	}
 }
 
-func clientIP(r *http.Request) string {
+func (s *Server) clientIP(r *http.Request) string {
+	if s.cfg.TrustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			if i := strings.IndexByte(xff, ','); i > 0 {
+				return strings.TrimSpace(xff[:i])
+			}
+			return strings.TrimSpace(xff)
+		}
+		if rip := r.Header.Get("X-Real-IP"); rip != "" {
+			return strings.TrimSpace(rip)
+		}
+	}
+
 	host := r.RemoteAddr
 	if i := strings.LastIndexByte(host, ':'); i > 0 {
 		host = host[:i]
@@ -345,9 +357,17 @@ func clientIP(r *http.Request) string {
 }
 
 func (s *Server) baseURL(r *http.Request) string {
+	if s.cfg.BaseURL != "" {
+		return strings.TrimSuffix(s.cfg.BaseURL, "/")
+	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
+	}
+	if s.cfg.TrustProxy {
+		if p := r.Header.Get("X-Forwarded-Proto"); p != "" {
+			scheme = strings.TrimSpace(p)
+		}
 	}
 	return scheme + "://" + r.Host
 }
