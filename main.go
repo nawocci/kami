@@ -5,7 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"flag"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -31,6 +31,7 @@ type Config struct {
 	RatePerMin int
 	Burst      int
 	TrustProxy bool
+	Debug      bool
 }
 
 func defaultConfig() Config {
@@ -58,6 +59,7 @@ func bindFlags(fs *flag.FlagSet, cfg *Config) {
 	fs.IntVar(&cfg.RatePerMin, "rate", cfg.RatePerMin, "requests per minute per ip")
 	fs.IntVar(&cfg.Burst, "burst", cfg.Burst, "token bucket size per ip")
 	fs.BoolVar(&cfg.TrustProxy, "trust-proxy", cfg.TrustProxy, "honour x-forwarded-for and x-forwarded-proto")
+	fs.BoolVar(&cfg.Debug, "debug", cfg.Debug, "log every request")
 }
 
 func main() {
@@ -65,13 +67,20 @@ func main() {
 	bindFlags(flag.CommandLine, &cfg)
 	flag.Parse()
 
+	level := slog.LevelInfo
+	if cfg.Debug {
+		level = slog.LevelDebug
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+
 	if cfg.ACMEDir == "" {
 		cfg.ACMEDir = filepath.Join(cfg.DataDir, "acme")
 	}
 
 	st, err := OpenStore(cfg.DataDir, cfg.Quota)
 	if err != nil {
-		log.Fatal(err)
+		slog.Error("startup", "err", err)
+		os.Exit(1)
 	}
 	defer st.Close()
 
@@ -100,7 +109,7 @@ func main() {
 
 		// :80 answers the acme http-01 challenge and redirects everything else.
 		go func() {
-			log.Printf("http on :80 (acme + redirect)")
+			slog.Info("http listening", "addr", ":80", "role", "acme+redirect")
 			errCh <- http.ListenAndServe(":80", m.HTTPHandler(redirectHTTPS(cfg.Domain)))
 		}()
 
@@ -111,13 +120,13 @@ func main() {
 			NextProtos:     []string{"h2", "http/1.1", acme.ALPNProto},
 		}
 		go func() {
-			log.Printf("https on :443 for %s", cfg.Domain)
+			slog.Info("https listening", "addr", ":443", "domain", cfg.Domain)
 			errCh <- srv.ListenAndServeTLS("", "")
 		}()
 	} else {
 		srv.Addr = cfg.Addr
 		go func() {
-			log.Printf("listening on %s", cfg.Addr)
+			slog.Info("listening", "addr", cfg.Addr, "data", cfg.DataDir)
 			errCh <- srv.ListenAndServe()
 		}()
 	}
@@ -125,17 +134,17 @@ func main() {
 	select {
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("serve: %v", err)
+			slog.Error("serve", "err", err)
 			stop()
 		}
 	case <-ctx.Done():
 	}
 
-	log.Printf("shutting down")
+	slog.Info("shutting down")
 	shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutCtx); err != nil {
-		log.Printf("shutdown: %v", err)
+		slog.Warn("shutdown", "err", err)
 	}
 }
 

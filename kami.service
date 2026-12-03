@@ -1,0 +1,46 @@
+[Unit]
+Description=kami 紙 — pastebin and file host
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kami
+Group=kami
+ExecStart=/usr/local/bin/kami \
+  -domain kami.example.com \
+  -acme-email you@example.com \
+  -data /var/lib/kami \
+  -quota 21474836480 \
+  -max-size 104857600 \
+  -max-text 1048576
+Restart=on-failure
+RestartSec=2s
+
+# Certificates and blobs are the only writable state.
+StateDirectory=kami
+WorkingDirectory=/var/lib/kami
+
+# Hardening. The binary needs :80 and :443 and nothing else.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -60,7 +61,51 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /{id}", s.handleDelete)
 	mux.HandleFunc("POST /{id}/delete", s.handleDelete)
 
-	return mux
+	return s.recoverer(s.logger(mux))
+}
+
+// ---------------------------------------------------------------------------
+// middleware
+
+func (s *Server) logger(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w, code: 200}
+		next.ServeHTTP(sw, r)
+		slog.Debug("req",
+			"method", r.Method, "path", r.URL.Path, "code", sw.code,
+			"bytes", sw.n, "dur", time.Since(start).Round(time.Microsecond),
+			"ip", s.clientIP(r))
+	})
+}
+
+func (s *Server) recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				if v == http.ErrAbortHandler {
+					panic(v)
+				}
+				slog.Error("panic", "path", r.URL.Path, "v", v)
+				http.Error(w, "internal error", 500)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	code int
+	n    int64
+}
+
+func (w *statusWriter) WriteHeader(c int) { w.code = c; w.ResponseWriter.WriteHeader(c) }
+
+func (w *statusWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.n += int64(n)
+	return n, err
 }
 
 // ---------------------------------------------------------------------------
