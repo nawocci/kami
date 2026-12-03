@@ -790,3 +790,22 @@ func countFiles(t *testing.T, st *Store) int {
 	}
 	return n
 }
+
+// TestSendfilePathSurvivesWrapping guards the hot path: http.ServeContent only
+// reaches sendfile(2) if the ResponseWriter still implements io.ReaderFrom.
+// A logging wrapper that hides it turns every download into a userspace copy.
+func TestSendfilePathSurvivesWrapping(t *testing.T) {
+	var rw http.ResponseWriter = &statusWriter{ResponseWriter: nopResponseWriter{}}
+	if _, ok := rw.(io.ReaderFrom); !ok {
+		t.Fatal("statusWriter drops io.ReaderFrom, so sendfile is bypassed")
+	}
+	if _, ok := rw.(http.Flusher); !ok {
+		t.Fatal("statusWriter drops http.Flusher")
+	}
+}
+
+type nopResponseWriter struct{}
+
+func (nopResponseWriter) Header() http.Header         { return http.Header{} }
+func (nopResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (nopResponseWriter) WriteHeader(int)             {}

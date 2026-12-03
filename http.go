@@ -94,6 +94,10 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 	})
 }
 
+// statusWriter records the status code and byte count for logging. It has to
+// forward the optional interfaces of the wrapped writer: http.ServeContent
+// checks for io.ReaderFrom to decide whether it can use sendfile(2), and a
+// wrapper that hides it silently turns every download into a userspace copy.
 type statusWriter struct {
 	http.ResponseWriter
 	code int
@@ -107,6 +111,24 @@ func (w *statusWriter) Write(p []byte) (int, error) {
 	w.n += int64(n)
 	return n, err
 }
+
+func (w *statusWriter) ReadFrom(src io.Reader) (int64, error) {
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(src)
+		w.n += n
+		return n, err
+	}
+	return io.Copy(writerOnly{w}, src)
+}
+
+func (w *statusWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// writerOnly hides ReadFrom so io.Copy cannot recurse back into it.
+type writerOnly struct{ io.Writer }
 
 // ---------------------------------------------------------------------------
 // create
