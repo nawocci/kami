@@ -31,6 +31,7 @@ type Config struct {
 	RatePerMin int
 	Burst      int
 	TrustProxy bool
+	Fsync      bool
 	Debug      bool
 }
 
@@ -43,6 +44,7 @@ func defaultConfig() Config {
 		Quota:      20 << 30,
 		RatePerMin: 120,
 		Burst:      30,
+		Fsync:      true,
 	}
 }
 
@@ -53,12 +55,13 @@ func bindFlags(fs *flag.FlagSet, cfg *Config) {
 	fs.StringVar(&cfg.ACMEDir, "acme-cache", cfg.ACMEDir, "certificate cache dir (default <data>/acme)")
 	fs.StringVar(&cfg.BaseURL, "base-url", cfg.BaseURL, "public base url for generated links (default: from request)")
 	fs.StringVar(&cfg.DataDir, "data", cfg.DataDir, "storage directory")
-	fs.Int64Var(&cfg.MaxSize, "max-size", cfg.MaxSize, "max upload size in bytes")
-	fs.Int64Var(&cfg.MaxText, "max-text", cfg.MaxText, "max paste size in bytes")
-	fs.Int64Var(&cfg.Quota, "quota", cfg.Quota, "total blob storage budget in bytes")
+	fs.Var((*sizeValue)(&cfg.MaxSize), "max-size", "max upload size: 100MiB, 500MB or plain bytes")
+	fs.Var((*sizeValue)(&cfg.MaxText), "max-text", "max paste size: 1MiB, 256KB or plain bytes")
+	fs.Var((*sizeValue)(&cfg.Quota), "quota", "total blob storage budget: 20GiB, 500MB or plain bytes")
 	fs.IntVar(&cfg.RatePerMin, "rate", cfg.RatePerMin, "requests per minute per ip")
 	fs.IntVar(&cfg.Burst, "burst", cfg.Burst, "token bucket size per ip")
 	fs.BoolVar(&cfg.TrustProxy, "trust-proxy", cfg.TrustProxy, "honour x-forwarded-for and x-forwarded-proto")
+	fs.BoolVar(&cfg.Fsync, "fsync", cfg.Fsync, "fsync each upload before committing (off is ~4x faster but a power cut can leave a truncated file)")
 	fs.BoolVar(&cfg.Debug, "debug", cfg.Debug, "log every request")
 }
 
@@ -77,7 +80,7 @@ func main() {
 		cfg.ACMEDir = filepath.Join(cfg.DataDir, "acme")
 	}
 
-	st, err := OpenStore(cfg.DataDir, cfg.Quota)
+	st, err := OpenStore(cfg.DataDir, cfg.Quota, cfg.Fsync)
 	if err != nil {
 		slog.Error("startup", "err", err)
 		os.Exit(1)

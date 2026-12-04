@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -27,11 +28,12 @@ func newTestServer(t testing.TB, tune func(*Config)) (*httptest.Server, *Store) 
 	cfg.MaxText = 64 << 10
 	cfg.RatePerMin = 1_000_000
 	cfg.Burst = 1_000_000
+	cfg.Fsync = false
 	if tune != nil {
 		tune(&cfg)
 	}
 
-	st, err := OpenStore(cfg.DataDir, cfg.Quota)
+	st, err := OpenStore(cfg.DataDir, cfg.Quota, false)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -809,3 +811,67 @@ type nopResponseWriter struct{}
 func (nopResponseWriter) Header() http.Header         { return http.Header{} }
 func (nopResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
 func (nopResponseWriter) WriteHeader(int)             {}
+
+func TestParseSize(t *testing.T) {
+	cases := map[string]int64{
+		"104857600": 100 << 20,
+		"20GiB":     20 << 30,
+		"100MiB":    100 << 20,
+		"1MiB":      1 << 20,
+		"500MB":     500_000_000,
+		"1k":        1 << 10,
+		"2G":        2 << 30,
+		"512b":      512,
+		"0":         0,
+	}
+	for in, want := range cases {
+		got, err := parseSize(in)
+		if err != nil {
+			t.Errorf("parseSize(%q): %v", in, err)
+			continue
+		}
+		if got != want {
+			t.Errorf("parseSize(%q) = %d, want %d", in, got, want)
+		}
+	}
+	for _, bad := range []string{"", "-5MiB", "banana", "MiB"} {
+		if _, err := parseSize(bad); err == nil {
+			t.Errorf("parseSize(%q): expected error", bad)
+		}
+	}
+}
+
+// TestFlagDefaults guards the invariant that bit us once: a zero value for a
+// size limit silently rejects every upload.
+func TestFlagDefaults(t *testing.T) {
+	cfg := defaultConfig()
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	bindFlags(fs, &cfg)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if cfg.MaxSize <= 0 || cfg.MaxText <= 0 || cfg.Quota <= 0 {
+		t.Fatalf("zero size limit: max-size=%d max-text=%d quota=%d",
+			cfg.MaxSize, cfg.MaxText, cfg.Quota)
+	}
+	if cfg.MaxText > cfg.MaxSize {
+		t.Fatalf("max-text (%d) exceeds max-size (%d)", cfg.MaxText, cfg.MaxSize)
+	}
+	if cfg.Quota < cfg.MaxSize {
+		t.Fatalf("quota (%d) is smaller than a single upload (%d)", cfg.Quota, cfg.MaxSize)
+	}
+	if !cfg.Fsync {
+		t.Fatal("fsync should default on")
+	}
+
+	// And the human-readable forms parse.
+	cfg2 := defaultConfig()
+	fs2 := flag.NewFlagSet("test", flag.ContinueOnError)
+	bindFlags(fs2, &cfg2)
+	if err := fs2.Parse([]string{"-quota", "20GiB", "-max-size", "100MiB", "-max-text", "256KB"}); err != nil {
+		t.Fatalf("parse sizes: %v", err)
+	}
+	if cfg2.Quota != 20<<30 || cfg2.MaxSize != 100<<20 || cfg2.MaxText != 256_000 {
+		t.Fatalf("size flags: %+v", cfg2)
+	}
+}

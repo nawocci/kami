@@ -70,6 +70,7 @@ type Store struct {
 	blobs string
 	tmp   string
 	quota int64
+	sync  bool // fsync blobs before the row is committed
 	used  atomic.Int64
 
 	// wmu serialises writes: sqlite has one writer and modernc surfaces
@@ -77,12 +78,13 @@ type Store struct {
 	wmu sync.Mutex
 }
 
-func OpenStore(root string, quota int64) (*Store, error) {
+func OpenStore(root string, quota int64, fsync bool) (*Store, error) {
 	s := &Store{
 		root:  root,
 		blobs: filepath.Join(root, "blobs"),
 		tmp:   filepath.Join(root, "tmp"),
 		quota: quota,
+		sync:  fsync,
 	}
 	for _, d := range []string{s.blobs, s.tmp} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -187,6 +189,11 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 		return nil, ErrEmpty
 	case n > o.MaxSize:
 		return nil, ErrTooLarge
+	}
+	if s.sync {
+		if err := tmp.Sync(); err != nil {
+			return nil, err
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		return nil, err
