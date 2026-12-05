@@ -875,3 +875,21 @@ func TestFlagDefaults(t *testing.T) {
 		t.Fatalf("size flags: %+v", cfg2)
 	}
 }
+
+func TestViewCounter(t *testing.T) {
+	srv, st := newTestServer(t, nil)
+	id := createRaw(t, srv, "counted", "", nil)
+
+	for i := 0; i < 3; i++ {
+		do(t, "GET", srv.URL+"/"+id, nil, map[string]string{"Accept": "*/*"})
+	}
+	st.flushHits(t.Context())
+
+	f, err := st.Get(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Hits != 3 {
+		t.Fatalf("hits: %d, want 3", f.Hits)
+	}
+}

@@ -279,6 +279,7 @@ func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 		s.storeError(w, r, err)
 		return
 	}
+	s.store.RecordHit(f.ID)
 
 	if !wantsHTML(r) || !isTextual(f.MIME) {
 		s.serveBlob(w, r, f)
@@ -312,6 +313,7 @@ func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 		"Size":    humanSize(f.Size),
 		"MIME":    f.MIME,
 		"Expires": expiryLabel(f),
+		"Hits":    f.Hits,
 		"RawURL":  "/" + f.ID + "/raw",
 	})
 }
@@ -326,6 +328,7 @@ func (s *Server) handleRaw(w http.ResponseWriter, r *http.Request) {
 		s.storeError(w, r, err)
 		return
 	}
+	s.store.RecordHit(f.ID)
 	s.serveBlob(w, r, f)
 }
 

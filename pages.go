@@ -19,6 +19,7 @@ const viewPage = `<!doctype html>
     <h1><a href="/" style="color:inherit">紙</a> <span class="id">{{.ID}}</span></h1>
     <span class="pill">{{.Size}}</span>
     <span class="pill">{{.Expires}}</span>
+    <span class="pill">{{.Hits}} views</span>
   </div>
   <div class="actions">
     <button class="copy" id="copy">copy text</button>

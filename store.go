@@ -48,6 +48,7 @@ type File struct {
 	Name        string
 	Created     time.Time
 	ExpiresAt   time.Time // zero value means permanent
+	Hits        int64
 	DeleteToken string
 }
 
@@ -74,6 +75,7 @@ type Store struct {
 	used  atomic.Int64
 
 	cache *metaCache
+	hits  chan string
 
 	// wmu serialises writes: sqlite has one writer and modernc surfaces
 	// contention as SQLITE_BUSY rather than queueing it politely.
@@ -88,6 +90,7 @@ func OpenStore(root string, quota int64, fsync bool) (*Store, error) {
 		quota: quota,
 		sync:  fsync,
 		cache: newMetaCache(200_000),
+		hits:  make(chan string, 8192),
 	}
 	for _, d := range []string{s.blobs, s.tmp} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -142,6 +145,7 @@ CREATE TABLE IF NOT EXISTS files (
 	name       TEXT NOT NULL DEFAULT '',
 	created      INTEGER NOT NULL,
 	expires_at   INTEGER,          -- unix milliseconds; NULL = permanent
+	hits         INTEGER NOT NULL DEFAULT 0,
 	delete_token TEXT NOT NULL
 ) WITHOUT ROWID;
 
@@ -316,9 +320,9 @@ func (s *Store) Get(ctx context.Context, id string) (*File, error) {
 		exp     sql.NullInt64
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, sha256, size, mime, name, created, expires_at, delete_token
+		`SELECT id, sha256, size, mime, name, created, expires_at, hits, delete_token
 		 FROM files WHERE id = ?`, id).
-		Scan(&f.ID, &f.SHA256, &f.Size, &f.MIME, &f.Name, &created, &exp, &f.DeleteToken)
+		Scan(&f.ID, &f.SHA256, &f.Size, &f.MIME, &f.Name, &created, &exp, &f.Hits, &f.DeleteToken)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -478,16 +482,64 @@ func dropOrphans(ctx context.Context, tx *sql.Tx) ([]orphan, error) {
 	return out, nil
 }
 
+// RecordHit queues a view count. Dropped rather than blocking when the queue is
+// full: a view counter is never worth adding latency to a download.
+func (s *Store) RecordHit(id string) {
+	select {
+	case s.hits <- id:
+	default:
+	}
+}
+
+func (s *Store) flushHits(ctx context.Context) {
+	batch := make(map[string]int64, 256)
+	for {
+		select {
+		case id := <-s.hits:
+			batch[id]++
+			if len(batch) < 256 {
+				continue
+			}
+		default:
+		}
+		break
+	}
+	if len(batch) == 0 {
+		return
+	}
+
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	for id, n := range batch {
+		tx.ExecContext(ctx, `UPDATE files SET hits = hits + ? WHERE id = ?`, n, id)
+	}
+	if err := tx.Commit(); err == nil {
+		for id, n := range batch {
+			s.cache.bump(id, n)
+		}
+	}
+}
+
 // Janitor deletes expired pastes and their unreferenced blobs. One goroutine,
 // no external scheduler.
 func (s *Store) Janitor(ctx context.Context) {
-	t := time.NewTicker(30 * time.Second)
-	defer t.Stop()
+	sweep := time.NewTicker(30 * time.Second)
+	flush := time.NewTicker(5 * time.Second)
+	defer sweep.Stop()
+	defer flush.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			s.flushHits(context.Background())
 			return
-		case <-t.C:
+		case <-flush.C:
+			s.flushHits(ctx)
+		case <-sweep.C:
 			if err := s.sweep(ctx); err != nil {
 				slog.Error("sweep", "err", err)
 			}
@@ -558,6 +610,14 @@ func (c *metaCache) put(f *File) {
 		}
 	}
 	c.m[f.ID] = f
+}
+
+func (c *metaCache) bump(id string, n int64) {
+	c.mu.Lock()
+	if f := c.m[id]; f != nil {
+		f.Hits += n
+	}
+	c.mu.Unlock()
 }
 
 func (c *metaCache) del(id string) {
