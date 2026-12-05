@@ -73,6 +73,8 @@ type Store struct {
 	sync  bool // fsync blobs before the row is committed
 	used  atomic.Int64
 
+	cache *metaCache
+
 	// wmu serialises writes: sqlite has one writer and modernc surfaces
 	// contention as SQLITE_BUSY rather than queueing it politely.
 	wmu sync.Mutex
@@ -85,6 +87,7 @@ func OpenStore(root string, quota int64, fsync bool) (*Store, error) {
 		tmp:   filepath.Join(root, "tmp"),
 		quota: quota,
 		sync:  fsync,
+		cache: newMetaCache(200_000),
 	}
 	for _, d := range []string{s.blobs, s.tmp} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -294,10 +297,19 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 	if expiresAt != nil {
 		f.ExpiresAt = time.UnixMilli(*expiresAt)
 	}
+	s.cache.put(f)
 	return f, nil
 }
 
 func (s *Store) Get(ctx context.Context, id string) (*File, error) {
+	now := time.Now()
+	if f := s.cache.get(id); f != nil {
+		if !f.ExpiresAt.IsZero() && now.After(f.ExpiresAt) {
+			return nil, ErrExpired
+		}
+		return f, nil
+	}
+
 	var (
 		f       File
 		created int64
@@ -316,10 +328,11 @@ func (s *Store) Get(ctx context.Context, id string) (*File, error) {
 	f.Created = time.Unix(created, 0)
 	if exp.Valid {
 		f.ExpiresAt = time.UnixMilli(exp.Int64)
-		if time.Now().After(f.ExpiresAt) {
+		if now.After(f.ExpiresAt) {
 			return nil, ErrExpired
 		}
 	}
+	s.cache.put(&f)
 	return &f, nil
 }
 
@@ -361,6 +374,7 @@ func (s *Store) Delete(ctx context.Context, id, token string) error {
 		return err
 	}
 
+	s.cache.del(id)
 	s.unlink(orphans)
 	return nil
 }
@@ -477,6 +491,7 @@ func (s *Store) Janitor(ctx context.Context) {
 			if err := s.sweep(ctx); err != nil {
 				slog.Error("sweep", "err", err)
 			}
+			s.cache.purgeExpired()
 		}
 	}
 }
@@ -506,6 +521,60 @@ func isUniqueViolation(err error) bool {
 	s := err.Error()
 	return strings.Contains(s, "UNIQUE constraint failed") ||
 		strings.Contains(s, "constraint failed: UNIQUE")
+}
+
+// ---------------------------------------------------------------------------
+// bounded metadata cache: an id -> File map with random-ish eviction. Hot
+// pastes never touch sqlite; cold ones pay one indexed lookup.
+
+type metaCache struct {
+	mu   sync.RWMutex
+	m    map[string]*File
+	max  int
+	keys []string
+}
+
+func newMetaCache(max int) *metaCache {
+	return &metaCache{m: make(map[string]*File, max/4), max: max}
+}
+
+func (c *metaCache) get(id string) *File {
+	c.mu.RLock()
+	f := c.m[id]
+	c.mu.RUnlock()
+	return f
+}
+
+func (c *metaCache) put(f *File) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.m[f.ID]; !ok {
+		c.keys = append(c.keys, f.ID)
+		if len(c.m) >= c.max {
+			for _, k := range c.keys[:c.max/8] {
+				delete(c.m, k)
+			}
+			c.keys = c.keys[c.max/8:]
+		}
+	}
+	c.m[f.ID] = f
+}
+
+func (c *metaCache) del(id string) {
+	c.mu.Lock()
+	delete(c.m, id)
+	c.mu.Unlock()
+}
+
+func (c *metaCache) purgeExpired() {
+	now := time.Now()
+	c.mu.Lock()
+	for id, f := range c.m {
+		if !f.ExpiresAt.IsZero() && now.After(f.ExpiresAt) {
+			delete(c.m, id)
+		}
+	}
+	c.mu.Unlock()
 }
 
 func randString(n int) string {
