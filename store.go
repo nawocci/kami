@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -33,6 +34,17 @@ var (
 	ErrIDTaken   = errors.New("custom id already taken")
 )
 
+// Kind records how the content arrived, which decides how it is served back.
+// It is deliberately not derived from the mime type: a .txt dropped into the
+// upload box and a .txt pasted into the text box are the same bytes, but
+// someone who uploads a file expects a download, not a rendered page.
+type Kind string
+
+const (
+	KindText Kind = "text" // pasted content: render inline, viewable in a browser
+	KindFile Kind = "file" // uploaded file: always download
+)
+
 // base58: no 0, O, I or l, so ids survive being read off a screen and retyped
 const (
 	idAlphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -46,6 +58,7 @@ type File struct {
 	Size        int64
 	MIME        string
 	Name        string
+	Kind        Kind // how the client sent it, not what the bytes are
 	Created     time.Time
 	ExpiresAt   time.Time // zero value means permanent
 	Hits        int64
@@ -58,6 +71,7 @@ type PutOptions struct {
 	MaxSize int64
 	MIME    string // hint; sniffed when empty
 	Name    string
+	Kind    Kind
 	TTL     time.Duration // 0 = permanent
 	// ID requests a specific slug instead of a random one. It must already be
 	// validated; a collision returns ErrIDTaken rather than silently falling
@@ -114,6 +128,13 @@ func OpenStore(root string, quota int64, fsync bool) (*Store, error) {
 		return nil, err
 	}
 
+	// CREATE TABLE IF NOT EXISTS leaves an older database without new columns,
+	// so add them explicitly.
+	if err := migrate(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+
 	var used sql.NullInt64
 	if err := db.QueryRow(`SELECT SUM(size) FROM blobs`).Scan(&used); err != nil {
 		db.Close()
@@ -143,6 +164,7 @@ CREATE TABLE IF NOT EXISTS files (
 	size       INTEGER NOT NULL,
 	mime       TEXT NOT NULL,
 	name       TEXT NOT NULL DEFAULT '',
+	kind       TEXT NOT NULL DEFAULT 'text',
 	created      INTEGER NOT NULL,
 	expires_at   INTEGER,          -- unix milliseconds; NULL = permanent
 	hits         INTEGER NOT NULL DEFAULT 0,
@@ -154,6 +176,46 @@ CREATE INDEX IF NOT EXISTS files_sha ON files(sha256);
 `
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// migrate brings a database created by an older build up to the current
+// schema. Every step is idempotent so it can run on every start.
+func migrate(db *sql.DB) error {
+	have, err := columns(db, "files")
+	if err != nil {
+		return err
+	}
+	if !have["kind"] {
+		if _, err := db.Exec(`ALTER TABLE files ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'`); err != nil {
+			return err
+		}
+		// Backfill: before this column existed, only uploads ever got a
+		// filename, so that is a reliable marker for "this was a file". Runs
+		// once, inside the "column missing" branch, so it cannot later
+		// overwrite a deliberate ?kind=text.
+		if _, err := db.Exec(`UPDATE files SET kind = 'file' WHERE name <> ''`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func columns(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out[name] = true
+	}
+	return out, rows.Err()
+}
 
 // BlobPath fans out two levels so a directory never holds more than ~65k
 // entries no matter how many uploads pile up.
@@ -265,9 +327,9 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 			id = randString(idLen)
 		}
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO files(id, sha256, size, mime, name, created, expires_at, delete_token)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, sha, n, mimeType, o.Name, now.Unix(), expiresAt, token)
+			`INSERT INTO files(id, sha256, size, mime, name, kind, created, expires_at, delete_token)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, sha, n, mimeType, o.Name, string(o.Kind), now.Unix(), expiresAt, token)
 		if err == nil {
 			break
 		}
@@ -295,7 +357,7 @@ func (s *Store) Put(ctx context.Context, r io.Reader, o PutOptions) (*File, erro
 	}
 
 	f := &File{
-		ID: id, SHA256: sha, Size: n, MIME: mimeType, Name: o.Name,
+		ID: id, SHA256: sha, Size: n, MIME: mimeType, Name: o.Name, Kind: o.Kind,
 		Created: now, DeleteToken: token,
 	}
 	if expiresAt != nil {
@@ -316,19 +378,21 @@ func (s *Store) Get(ctx context.Context, id string) (*File, error) {
 
 	var (
 		f       File
+		kind    string
 		created int64
 		exp     sql.NullInt64
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, sha256, size, mime, name, created, expires_at, hits, delete_token
+		`SELECT id, sha256, size, mime, name, kind, created, expires_at, hits, delete_token
 		 FROM files WHERE id = ?`, id).
-		Scan(&f.ID, &f.SHA256, &f.Size, &f.MIME, &f.Name, &created, &exp, &f.Hits, &f.DeleteToken)
+		Scan(&f.ID, &f.SHA256, &f.Size, &f.MIME, &f.Name, &kind, &created, &exp, &f.Hits, &f.DeleteToken)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	f.Kind = Kind(kind)
 	f.Created = time.Unix(created, 0)
 	if exp.Valid {
 		f.ExpiresAt = time.UnixMilli(exp.Int64)

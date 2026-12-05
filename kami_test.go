@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -891,5 +892,224 @@ func TestViewCounter(t *testing.T) {
 	}
 	if f.Hits != 3 {
 		t.Fatalf("hits: %d, want 3", f.Hits)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// paste vs upload: how the content arrived decides how it is served back
+
+func TestUploadedTextFileDownloads(t *testing.T) {
+	srv, _ := newTestServer(t, nil)
+
+	// The reported case: a .txt dropped into the upload box must download, not
+	// render, even though text/plain is perfectly safe to display.
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, _ := mw.CreateFormFile("file", "notes.txt")
+	fw.Write([]byte("some notes\n"))
+	mw.Close()
+
+	code, _, out := do(t, "POST", srv.URL+"/", &buf,
+		map[string]string{"Content-Type": mw.FormDataContentType()})
+	if code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, out)
+	}
+	link := strings.TrimSpace(out)
+
+	_, h, body := do(t, "GET", link, nil,
+		map[string]string{"Accept": "text/html,application/xhtml+xml"})
+	if cd := h.Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment") {
+		t.Fatalf("uploaded .txt should download, got %q", cd)
+	}
+	if !strings.Contains(h.Get("Content-Disposition"), "notes.txt") {
+		t.Fatalf("filename lost: %q", h.Get("Content-Disposition"))
+	}
+	// And the bytes are still the bytes, not an html viewer.
+	if body != "some notes\n" {
+		t.Fatalf("body: %q", body)
+	}
+}
+
+func TestUploadedTextFileDownloadsViaPut(t *testing.T) {
+	srv, _ := newTestServer(t, nil)
+
+	code, _, out := do(t, "PUT", srv.URL+"/?name=report.txt", strings.NewReader("csv,data\n1,2\n"), nil)
+	if code != http.StatusCreated {
+		t.Fatalf("put: %d %s", code, out)
+	}
+	id := strings.TrimPrefix(strings.TrimSpace(out), srv.URL+"/")
+	id = strings.SplitN(id, "/", 2)[0]
+
+	_, h, _ := do(t, "GET", srv.URL+"/"+id, nil, map[string]string{"Accept": "text/html"})
+	if cd := h.Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment") {
+		t.Fatalf("PUT upload should download, got %q", cd)
+	}
+}
+
+func TestPastedTextRendersInline(t *testing.T) {
+	srv, _ := newTestServer(t, nil)
+
+	id := createRaw(t, srv, "just a note", "", nil)
+
+	_, _, body := do(t, "GET", srv.URL+"/"+id, nil, map[string]string{"Accept": "text/html"})
+	if !strings.Contains(body, "<!doctype html>") {
+		t.Fatal("paste should render the viewer page")
+	}
+
+	// And curl still gets the bare bytes.
+	_, h, raw := do(t, "GET", srv.URL+"/"+id, nil, map[string]string{"Accept": "*/*"})
+	if cd := h.Get("Content-Disposition"); !strings.HasPrefix(cd, "inline") {
+		t.Fatalf("paste raw should be inline, got %q", cd)
+	}
+	if raw != "just a note" {
+		t.Fatalf("raw: %q", raw)
+	}
+}
+
+func TestDispositionOverrides(t *testing.T) {
+	srv, _ := newTestServer(t, nil)
+
+	// A paste can be forced to download.
+	id := createRaw(t, srv, "text", "", nil)
+	_, h, _ := do(t, "GET", srv.URL+"/"+id+"?dl=1", nil, map[string]string{"Accept": "text/html"})
+	if cd := h.Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment") {
+		t.Fatalf("?dl=1 on a paste: %q", cd)
+	}
+
+	// A file can be forced inline, which is how you view an uploaded .txt.
+	code, _, out := do(t, "PUT", srv.URL+"/?name=x.txt", strings.NewReader("view me"), nil)
+	if code != http.StatusCreated {
+		t.Fatalf("put: %d", code)
+	}
+	fid := strings.SplitN(strings.TrimPrefix(strings.TrimSpace(out), srv.URL+"/"), "/", 2)[0]
+
+	_, h, body := do(t, "GET", srv.URL+"/"+fid+"?raw=1", nil, map[string]string{"Accept": "text/html"})
+	if cd := h.Get("Content-Disposition"); !strings.HasPrefix(cd, "inline") {
+		t.Fatalf("?raw=1 on a file: %q", cd)
+	}
+	if body != "view me" {
+		t.Fatalf("?raw=1 body: %q", body)
+	}
+}
+
+func TestKindIsPersisted(t *testing.T) {
+	srv, st := newTestServer(t, nil)
+
+	pasteID := createRaw(t, srv, "paste", "", nil)
+	code, _, out := do(t, "PUT", srv.URL+"/?name=f.txt", strings.NewReader("file"), nil)
+	if code != http.StatusCreated {
+		t.Fatalf("put: %d", code)
+	}
+	fileID := strings.SplitN(strings.TrimPrefix(strings.TrimSpace(out), srv.URL+"/"), "/", 2)[0]
+
+	for id, want := range map[string]Kind{pasteID: KindText, fileID: KindFile} {
+		f, err := st.Get(t.Context(), id)
+		if err != nil {
+			t.Fatalf("get %s: %v", id, err)
+		}
+		if f.Kind != want {
+			t.Fatalf("%s: kind %q, want %q", id, f.Kind, want)
+		}
+	}
+
+	// Kind must survive a cache miss, i.e. come back from sqlite.
+	st.cache.del(fileID)
+	f, err := st.Get(t.Context(), fileID)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if f.Kind != KindFile {
+		t.Fatalf("kind after cache eviction: %q", f.Kind)
+	}
+}
+
+func TestKindOverrideParam(t *testing.T) {
+	srv, st := newTestServer(t, nil)
+
+	// POST normally means paste; ?kind=file makes it an upload.
+	code, _, out := do(t, "POST", srv.URL+"/?kind=file", strings.NewReader("x"),
+		map[string]string{"Content-Type": "text/plain"})
+	if code != http.StatusCreated {
+		t.Fatalf("status %d: %s", code, out)
+	}
+	id := strings.TrimPrefix(strings.TrimSpace(out), srv.URL+"/")
+	f, err := st.Get(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Kind != KindFile {
+		t.Fatalf("?kind=file gave %q", f.Kind)
+	}
+
+	// PUT normally means file; ?kind=text makes it a paste.
+	code, _, out = do(t, "PUT", srv.URL+"/?kind=text", strings.NewReader("y"), nil)
+	if code != http.StatusCreated {
+		t.Fatalf("status %d: %s", code, out)
+	}
+	id = strings.TrimPrefix(strings.TrimSpace(out), srv.URL+"/")
+	f, err = st.Get(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Kind != KindText {
+		t.Fatalf("?kind=text gave %q", f.Kind)
+	}
+}
+
+// TestMigrationAddsKindColumn opens a database created before the kind column
+// existed and checks it still works. CREATE TABLE IF NOT EXISTS would silently
+// leave the column missing.
+func TestMigrationAddsKindColumn(t *testing.T) {
+	dir := t.TempDir()
+
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "kami.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSchema := `
+CREATE TABLE blobs (sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, refs INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE files (
+	id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
+	mime TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+	created INTEGER NOT NULL, expires_at INTEGER,
+	hits INTEGER NOT NULL DEFAULT 0, delete_token TEXT NOT NULL
+) WITHOUT ROWID;
+INSERT INTO blobs VALUES('abc', 3, 1);
+INSERT INTO files VALUES('legacy', 'abc', 3, 'text/plain', 'old.txt', 0, NULL, 0, 'tok');`
+	if _, err := db.Exec(oldSchema); err != nil {
+		t.Fatalf("old schema: %v", err)
+	}
+	db.Close()
+
+	st, err := OpenStore(dir, 1<<20, false)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	defer st.Close()
+
+	f, err := st.Get(t.Context(), "legacy")
+	if err != nil {
+		t.Fatalf("read legacy row: %v", err)
+	}
+	// A row that had a filename was an upload in the old code, so the backfill
+	// has to mark it as one.
+	if f.Kind != KindFile {
+		t.Fatalf("legacy kind: %q, want %q", f.Kind, KindFile)
+	}
+
+	// And new writes work against the migrated table.
+	nf, err := st.Put(t.Context(), strings.NewReader("new"), PutOptions{
+		MaxSize: 100, Kind: KindFile,
+	})
+	if err != nil {
+		t.Fatalf("put after migrate: %v", err)
+	}
+	if nf.Kind != KindFile {
+		t.Fatalf("new kind: %q", nf.Kind)
+	}
+
+	// Re-running the migration must be a no-op, not an error.
+	if err := migrate(st.db); err != nil {
+		t.Fatalf("second migrate: %v", err)
 	}
 }

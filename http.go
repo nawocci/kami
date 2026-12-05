@@ -155,11 +155,19 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// curl -T sends PUT, curl --data-binary sends POST. Treat PUT as a file
-	// upload so binaries are not capped at the paste limit.
-	limit := s.cfg.MaxText
-	if r.Method == http.MethodPut {
-		limit = s.cfg.MaxSize
+	name := sanitizeName(q.Get("name"))
+	if name == "" {
+		name = sanitizeName(r.Header.Get("X-Filename"))
+	}
+	if name == "" {
+		// curl -T photo.jpg $HOST arrives as PUT /photo.jpg.
+		name = sanitizeName(r.PathValue("name"))
+	}
+
+	kind, limit := s.classify(r, name != "")
+	if kind == KindText {
+		// A paste has no filename; anything the client sent is noise.
+		name = ""
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxSize+1)
@@ -172,7 +180,13 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err == nil && mt == "multipart/form-data" {
 		f, cerr = s.createMultipart(r, ttl, customID)
 	} else {
-		f, cerr = s.store.Put(r.Context(), r.Body, PutOptions{MaxSize: limit, TTL: ttl, ID: customID})
+		var hint string
+		if name != "" {
+			hint = mime.TypeByExtension(filepath.Ext(name))
+		}
+		f, cerr = s.store.Put(r.Context(), r.Body, PutOptions{
+			MaxSize: limit, MIME: hint, Name: name, Kind: kind, TTL: ttl, ID: customID,
+		})
 	}
 	if cerr != nil {
 		s.storeError(w, r, cerr)
@@ -180,6 +194,26 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.respond(w, r, f, customID != "")
+}
+
+// classify decides whether a create is a paste or a file upload. That single
+// answer sets the size limit and how the result is served back, so the two can
+// never disagree.
+//
+// curl -T sends PUT, so PUT means "file". curl --data-binary and
+// wget --post-file send POST, so POST means "paste". A filename anywhere means
+// a file. ?kind=text or ?kind=file overrides all of it.
+func (s *Server) classify(r *http.Request, hasFilename bool) (Kind, int64) {
+	switch r.URL.Query().Get("kind") {
+	case "text":
+		return KindText, s.cfg.MaxText
+	case "file":
+		return KindFile, s.cfg.MaxSize
+	}
+	if r.Method == http.MethodPut || hasFilename {
+		return KindFile, s.cfg.MaxSize
+	}
+	return KindText, s.cfg.MaxText
 }
 
 // createMultipart picks the first part that looks like a file. Browsers and
@@ -204,8 +238,9 @@ func (s *Server) createMultipart(r *http.Request, ttl time.Duration, customID st
 			if name != "" {
 				hint = mime.TypeByExtension(filepath.Ext(name))
 			}
+			kind, limit := s.classify(r, true)
 			f, err := s.store.Put(r.Context(), p, PutOptions{
-				MaxSize: s.cfg.MaxSize, MIME: hint, Name: name, TTL: ttl, ID: customID,
+				MaxSize: limit, MIME: hint, Name: name, Kind: kind, TTL: ttl, ID: customID,
 			})
 			p.Close()
 			return f, err
@@ -213,8 +248,9 @@ func (s *Server) createMultipart(r *http.Request, ttl time.Duration, customID st
 
 		switch p.FormName() {
 		case "text", "content", "c", "paste":
+			kind, limit := s.classify(r, false)
 			f, err := s.store.Put(r.Context(), p, PutOptions{
-				MaxSize: s.cfg.MaxText, MIME: "text/plain; charset=utf-8", TTL: ttl, ID: customID,
+				MaxSize: limit, MIME: "text/plain; charset=utf-8", Kind: kind, TTL: ttl, ID: customID,
 			})
 			p.Close()
 			return f, err
@@ -244,6 +280,7 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, f *File, custom
 			"size":         f.Size,
 			"mime":         f.MIME,
 			"name":         f.Name,
+			"kind":         string(f.Kind),
 			"created":      f.Created.UTC().Format(time.RFC3339),
 			"delete_token": f.DeleteToken,
 		}
@@ -281,7 +318,9 @@ func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 	}
 	s.store.RecordHit(f.ID)
 
-	if !wantsHTML(r) || !isTextual(f.MIME) {
+	// Only pastes get the rendered page. An uploaded file goes straight to the
+	// download path, whatever its mime type says it could be.
+	if !wantsHTML(r) || f.Kind == KindFile || !isTextual(f.MIME) {
 		s.serveBlob(w, r, f)
 		return
 	}
@@ -353,16 +392,20 @@ func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request, f *File) {
 		h.Set("Cache-Control", "public, max-age=300")
 	}
 
-	// Anything a browser would execute on our origin gets forced to a download
-	// and sandboxed. Serving user html from the same origin as the app is how
-	// pastebins end up hosting phishing.
+	// How the content arrived decides how it goes back: an uploaded file always
+	// downloads, a paste renders inline. Mime is only a safety net on top, for
+	// pastes whose bytes a browser would execute. ?dl=1 and ?raw=1 override.
 	q := r.URL.Query()
 	disp := "inline"
 	switch {
 	case q.Get("dl") == "1":
 		disp = "attachment"
-	case dangerousMIME(f.MIME):
+	case q.Get("raw") == "1":
+		disp = "inline"
+	case f.Kind == KindFile || dangerousMIME(f.MIME):
 		disp = "attachment"
+	}
+	if dangerousMIME(f.MIME) {
 		h.Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	}
 

@@ -42,6 +42,7 @@ function showResult(data) {
   const bits = [];
   bits.push(`<b>${data.size}</b> bytes`);
   bits.push(`<b>${data.mime}</b>`);
+  bits.push(data.kind === "file" ? "downloads" : "viewable");
   bits.push(data.expires_at ? `expires <b>${new Date(data.expires_at).toLocaleString()}</b>` : "<b>permanent</b>");
   $("meta").innerHTML = bits.join(" &middot; ");
 
