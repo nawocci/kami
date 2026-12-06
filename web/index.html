@@ -3,91 +3,96 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>kami 紙 — paste &amp; file drop</title>
-<meta name="description" content="Minimal pastebin and file host. curl and wget friendly.">
+<title>kami — text & files</title>
+<meta name="description" content="Paste text or upload a file and get a link.">
 <meta name="referrer" content="no-referrer">
-<link rel="stylesheet" href="/style.css">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' x='2' font-size='26' fill='%23d4563a'>紙</text></svg>">
+<link rel="stylesheet" href="/style.css?v=5">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%232f5ee8'/%3E%3Cpath d='M10 8v16m12-16L10 20m5-5 8 9' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
 </head>
 <body>
-<div class="wrap">
-
-  <header>
-    <div class="logo"><span class="kanji">紙</span><span class="latin">kami</span></div>
-    <p class="tagline">paste it or drop it &middot; <code>curl --data-binary @file .</code></p>
+<div class="page-shell">
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Kami home"><svg class="brand-icon" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="9" fill="currentColor"/><path d="M10 8v16m12-16L10 20m5-5 8 9" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>kami</a>
+    <div class="topbar-copy"><h1>New link</h1><p>Paste a snippet, leave a note, or send a file.</p></div>
   </header>
 
-  <div class="tabs" role="tablist">
-    <button class="tab" role="tab" id="tab-text" aria-selected="true" aria-controls="panel-text">Text</button>
-    <button class="tab" role="tab" id="tab-file" aria-selected="false" aria-controls="panel-file">File</button>
-  </div>
+  <main>
+    <section class="composer" aria-label="Create a link">
+      <div class="composer-toolbar">
+        <div class="mode-tabs" role="tablist" aria-label="Content type">
+          <button class="mode-tab" role="tab" id="tab-text" aria-selected="true" aria-controls="panel-text"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 5h12M10 5v11M7 16h6"/></svg>Paste text</button>
+          <button class="mode-tab" role="tab" id="tab-file" aria-selected="false" aria-controls="panel-file" tabindex="-1"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 13V3m-4 4 4-4 4 4M4 12v5h12v-5"/></svg>Upload a file</button>
+        </div>
+      </div>
 
-  <div class="panel active" id="panel-text" role="tabpanel" aria-labelledby="tab-text">
-    <textarea class="field" id="text" placeholder="Paste anything here…" spellcheck="false" autofocus></textarea>
-  </div>
+      <div class="panel active" id="panel-text" role="tabpanel" aria-labelledby="tab-text">
+        <label class="sr-only" for="text">Text to share</label>
+        <textarea class="field" id="text" placeholder="Write or paste your text here…" spellcheck="false" autofocus></textarea>
+        <div class="editor-footer"><span>Plain text</span><span id="char-count">0 characters</span></div>
+      </div>
 
-  <div class="panel" id="panel-file" role="tabpanel" aria-labelledby="tab-file">
-    <div class="drop" id="drop" tabindex="0" role="button">
-      <div class="big">↑</div>
-      <strong id="drop-label">Drop a file, or click to browse</strong>
-      <span id="drop-hint">up to 100 MiB</span>
-      <input type="file" id="file" hidden>
-    </div>
-  </div>
+      <div class="panel" id="panel-file" role="tabpanel" aria-labelledby="tab-file">
+        <div class="drop" id="drop" tabindex="0" role="button" aria-label="Choose a file">
+          <svg class="upload-icon" width="32" height="40" viewBox="0 0 32 40" fill="none" aria-hidden="true"><path d="M20 1H2v38h28V11L20 1Z" stroke="currentColor"/><path d="M20 1v10h10M16 30V18m-5 5 5-5 5 5" stroke="currentColor"/></svg>
+          <strong id="drop-label">Drop a file here</strong>
+          <span id="drop-hint">or click to browse · up to 100 MiB</span>
+          <input type="file" id="file" hidden>
+        </div>
+      </div>
 
-  <div class="controls">
-    <div class="slug" title="Optional: choose the end of the URL yourself">
-      <span class="prefix" id="prefix">/</span>
-      <input id="slug" type="text" placeholder="custom-link" maxlength="64"
-             spellcheck="false" autocomplete="off" autocapitalize="off"
-             aria-label="custom link (optional)">
-    </div>
-    <div class="seg" role="radiogroup" aria-label="expiry">
-      <label><input type="radio" name="expiry" value="1h"><span>1h</span></label>
-      <label><input type="radio" name="expiry" value="1d"><span>1d</span></label>
-      <label><input type="radio" name="expiry" value="1w" checked><span>1w</span></label>
-      <label><input type="radio" name="expiry" value="30d"><span>30d</span></label>
-      <label><input type="radio" name="expiry" value="never"><span>∞</span></label>
-    </div>
-    <div class="spacer"></div>
-    <button class="go" id="go">Create paste</button>
-  </div>
+      <details class="advanced">
+        <summary>Link settings <span class="summary-note" id="expiry-note">Expires in 1 week</span></summary>
+        <div class="options">
+          <div class="custom-link">
+            <label class="input-label" for="slug">Custom link <span>(optional)</span></label>
+            <div class="slug">
+              <span class="prefix" id="prefix">/</span>
+              <input id="slug" type="text" placeholder="your-link" maxlength="64" spellcheck="false" autocomplete="off" autocapitalize="off">
+            </div>
+          </div>
+          <fieldset class="expiry-group">
+            <legend class="input-label">Expiration</legend>
+            <div class="expiry">
+              <label><input type="radio" name="expiry" value="1h"><span>1 hour</span></label>
+              <label><input type="radio" name="expiry" value="1d"><span>1 day</span></label>
+              <label><input type="radio" name="expiry" value="1w" checked><span>1 week</span></label>
+              <label><input type="radio" name="expiry" value="30d"><span>30 days</span></label>
+              <label><input type="radio" name="expiry" value="never"><span>Never</span></label>
+            </div>
+          </fieldset>
+        </div>
+      </details>
 
-  <div class="result" id="result">
-    <div class="row">
-      <input type="text" id="url" readonly>
-      <button class="copy" id="copy">copy</button>
-    </div>
-    <div class="meta" id="meta"></div>
-    <div class="warn" id="warn" hidden>
-      Delete key — the only way to remove this early:
-      <code id="token"></code>
-    </div>
-  </div>
+      <div class="action-row">
+        <span class="shortcut"><kbd id="shortcut-key">Ctrl</kbd> <kbd>↵</kbd> to create</span>
+        <button class="go" id="go">Create link</button>
+      </div>
+    </section>
 
-  <div class="err" id="err"></div>
+    <div class="err" id="err" role="alert"></div>
 
-  <div class="cheat">
-    <h2>from the terminal</h2>
-    <table>
-      <tr><td>paste a file</td><td><code>curl --data-binary @notes.txt $HOST</code></td></tr>
-      <tr><td>upload a file</td><td><code>curl -T photo.jpg $HOST</code></td></tr>
-      <tr><td>&nbsp;</td><td><code>curl -F file=@photo.jpg $HOST</code></td></tr>
-      <tr><td>wget</td><td><code>wget -qO- --post-file=notes.txt $HOST</code></td></tr>
-      <tr><td>pipe stdin</td><td><code>cat x | curl --data-binary @- $HOST</code></td></tr>
-      <tr><td>custom link</td><td><code>?slug=my-note</code></td></tr>
-      <tr><td>expires</td><td><code>?expire=1h</code> &middot; <code>1d</code> &middot; <code>1w</code> &middot; <code>30d</code> &middot; <code>never</code></td></tr>
-      <tr><td>fetch raw</td><td><code>curl $HOST/&lt;id&gt;</code></td></tr>
-      <tr><td>download</td><td><code>curl -OJ $HOST/&lt;id&gt;/raw</code></td></tr>
-      <tr><td>resume</td><td><code>curl -C - -O $HOST/&lt;id&gt;/raw</code></td></tr>
-      <tr><td>delete</td><td><code>curl -X DELETE "$HOST/&lt;id&gt;?token=&lt;key&gt;"</code></td></tr>
-      <tr><td>json</td><td><code>curl -H 'Accept: application/json' …</code></td></tr>
-    </table>
-  </div>
+    <section class="result" id="result" aria-live="polite" aria-label="Created link">
+      <h2>Your link is ready.</h2>
+      <div class="result-row">
+        <input type="text" id="url" readonly aria-label="Created link">
+        <button class="copy" id="copy">Copy link</button>
+      </div>
+      <div class="meta" id="meta"></div>
+      <div class="warn" id="warn" hidden><span>Save this key to delete your upload:</span> <code id="token"></code></div>
+    </section>
 
-  <footer>kami 紙 &middot; no accounts, no tracking, no javascript required to read</footer>
+    <details class="cli-help">
+      <summary>From the terminal <span aria-hidden="true">curl</span></summary>
+      <div class="commands">
+        <p><span>Paste text</span><code>curl --data-binary @notes.txt $HOST</code></p>
+        <p><span>Upload a file</span><code>curl -T photo.jpg $HOST</code></p>
+        <p><span>Read a file as text</span><code>curl --data-binary @notes.txt "$HOST/?kind=text"</code></p>
+      </div>
+    </details>
+  </main>
+
+  <footer class="footer"><span>100 MiB per upload</span></footer>
 </div>
-
 <script src="/app.js"></script>
 </body>
 </html>

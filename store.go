@@ -651,29 +651,62 @@ type metaCache struct {
 }
 
 func newMetaCache(max int) *metaCache {
+	if max < 1 {
+		max = 1
+	}
 	return &metaCache{m: make(map[string]*File, max/4), max: max}
 }
 
+// get returns a copy so callers cannot race with cache hit-count updates.
 func (c *metaCache) get(id string) *File {
 	c.mu.RLock()
+	defer c.mu.RUnlock()
 	f := c.m[id]
-	c.mu.RUnlock()
-	return f
+	if f == nil {
+		return nil
+	}
+	copy := *f
+	return &copy
 }
 
 func (c *metaCache) put(f *File) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, ok := c.m[f.ID]; !ok {
+		if len(c.keys) >= c.max*2 {
+			seen := make(map[string]struct{}, len(c.m))
+			keys := c.keys[:0]
+			for _, key := range c.keys {
+				if _, live := c.m[key]; !live {
+					continue
+				}
+				if _, duplicate := seen[key]; duplicate {
+					continue
+				}
+				seen[key] = struct{}{}
+				keys = append(keys, key)
+			}
+			c.keys = keys
+		}
 		c.keys = append(c.keys, f.ID)
 		if len(c.m) >= c.max {
-			for _, k := range c.keys[:c.max/8] {
-				delete(c.m, k)
+			evict := c.max / 8
+			if evict < 1 {
+				evict = 1
 			}
-			c.keys = c.keys[c.max/8:]
+			removed, scanned := 0, 0
+			for scanned < len(c.keys) && removed < evict {
+				if _, live := c.m[c.keys[scanned]]; live {
+					delete(c.m, c.keys[scanned])
+					removed++
+				}
+				scanned++
+			}
+			c.keys = c.keys[scanned:]
 		}
 	}
-	c.m[f.ID] = f
+	copy := *f
+	c.m[f.ID] = &copy
 }
 
 func (c *metaCache) bump(id string, n int64) {
@@ -682,6 +715,15 @@ func (c *metaCache) bump(id string, n int64) {
 		f.Hits += n
 	}
 	c.mu.Unlock()
+}
+
+func (c *metaCache) hitCount(id string) int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if f := c.m[id]; f != nil {
+		return f.Hits
+	}
+	return 0
 }
 
 func (c *metaCache) del(id string) {

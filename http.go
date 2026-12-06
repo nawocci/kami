@@ -352,7 +352,7 @@ func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 		"Size":    humanSize(f.Size),
 		"MIME":    f.MIME,
 		"Expires": expiryLabel(f),
-		"Hits":    f.Hits,
+		"Hits":    s.store.cache.hitCount(f.ID),
 		"RawURL":  "/" + f.ID + "/raw",
 	})
 }

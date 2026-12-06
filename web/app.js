@@ -6,19 +6,32 @@ const state = { file: null, tab: "text" };
 
 /* ---------------- tabs ---------------- */
 
-const GO_LABEL = { text: "Create paste", file: "Upload" };
+const GO_LABEL = { text: "Create link", file: "Upload" };
 
-for (const btn of document.querySelectorAll(".tab")) {
+const tabs = [...document.querySelectorAll(".mode-tab")];
+for (const btn of tabs) {
   btn.addEventListener("click", () => {
-    for (const t of document.querySelectorAll(".tab")) {
+    for (const t of tabs) {
       const on = t === btn;
       t.setAttribute("aria-selected", String(on));
+      t.tabIndex = on ? 0 : -1;
       $(t.getAttribute("aria-controls")).classList.toggle("active", on);
     }
     state.tab = btn.id === "tab-file" ? "file" : "text";
     $("go").textContent = GO_LABEL[state.tab];
     $("go").disabled = state.tab === "file" && !state.file;
-    if (state.tab === "text") $("text").focus();
+    clearFail();
+  });
+  btn.addEventListener("keydown", (e) => {
+    let next;
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") next = tabs[1 - tabs.indexOf(btn)];
+    if (e.key === "Home") next = tabs[0];
+    if (e.key === "End") next = tabs[tabs.length - 1];
+    if (next) {
+      e.preventDefault();
+      next.click();
+      next.focus();
+    }
   });
 }
 
@@ -34,17 +47,38 @@ function clearFail() {
   $("err").classList.remove("show");
 }
 
+const textArea = $("text");
+function updateCount() {
+  const count = textArea.value.length;
+  $("char-count").textContent = `${count.toLocaleString()} character${count === 1 ? "" : "s"}`;
+}
+textArea.addEventListener("input", updateCount);
+$("shortcut-key").textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
+
 function showResult(data) {
   clearFail();
   $("url").value = data.url;
   $("result").classList.add("show");
-
-  const bits = [];
-  bits.push(`<b>${data.size}</b> bytes`);
-  bits.push(`<b>${data.mime}</b>`);
-  bits.push(data.kind === "file" ? "downloads" : "viewable");
-  bits.push(data.expires_at ? `expires <b>${new Date(data.expires_at).toLocaleString()}</b>` : "<b>permanent</b>");
-  $("meta").innerHTML = bits.join(" &middot; ");
+  const addMeta = (text, strong) => {
+    const item = document.createElement("span");
+    if (strong) {
+      const value = document.createElement("b");
+      value.textContent = text;
+      item.appendChild(value);
+    } else {
+      item.textContent = text;
+    }
+    $("meta").appendChild(item);
+  };
+  $("meta").replaceChildren();
+  addMeta(`${data.size} bytes`, true);
+  addMeta(data.mime, true);
+  addMeta(data.kind === "file" ? "downloads" : "viewable", false);
+  if (data.expires_at) {
+    addMeta(`expires ${new Date(data.expires_at).toLocaleString()}`, false);
+  } else {
+    addMeta("permanent", true);
+  }
 
   if (data.delete_token) {
     $("token").textContent = data.delete_token;
@@ -84,6 +118,13 @@ const expiry = () => {
   return el ? el.value : "never";
 };
 
+const expiryLabels = { "1h": "Expires in 1 hour", "1d": "Expires in 1 day", "1w": "Expires in 1 week", "30d": "Expires in 30 days", never: "Never expires" };
+for (const radio of document.querySelectorAll('input[name="expiry"]')) {
+  radio.addEventListener("change", () => {
+    $("expiry-note").textContent = expiryLabels[expiry()];
+  });
+}
+
 function query() {
   const p = new URLSearchParams();
   p.set("expire", expiry());
@@ -110,14 +151,14 @@ async function create() {
   const isFile = state.tab === "file";
 
   if (isFile) {
-    if (!state.file) return fail("pick a file first");
+    if (!state.file) throw new Error("Choose a file first.");
     const fd = new FormData();
     fd.append("file", state.file, state.file.name);
     return send(fd, true);
   }
 
   const body = $("text").value;
-  if (!body.trim()) return fail("nothing to paste");
+  if (!body.trim()) throw new Error("Add some text before creating a link.");
   return send(new Blob([body]), false);
 }
 
@@ -130,6 +171,7 @@ $("go").addEventListener("click", async () => {
     slugInput.value = "";
     if (state.tab === "text") {
       $("text").value = "";
+      updateCount();
     } else {
       resetFile();
     }
@@ -188,8 +230,8 @@ function pick(f) {
 
 function resetFile() {
   state.file = null;
-  $("drop-label").textContent = "Drop a file, or click to browse";
-  $("drop-hint").textContent = "up to 100 MiB";
+  $("drop-label").textContent = "Drop a file here";
+  $("drop-hint").textContent = "or click to browse · up to 100 MiB";
   fileInput.value = "";
   $("go").disabled = state.tab === "file";
 }
@@ -213,10 +255,10 @@ $("copy").addEventListener("click", async () => {
     $("url").select();
     document.execCommand("copy");
   }
-  btn.textContent = "copied";
+  btn.textContent = "Copied";
   btn.classList.add("done");
   setTimeout(() => {
-    btn.textContent = "copy";
+    btn.textContent = "Copy link";
     btn.classList.remove("done");
   }, 1400);
 });

@@ -1113,3 +1113,66 @@ INSERT INTO files VALUES('legacy', 'abc', 3, 'text/plain', 'old.txt', 0, NULL, 0
 		t.Fatalf("second migrate: %v", err)
 	}
 }
+
+func TestMetaCacheOwnsValuesAndBoundsKeyHistory(t *testing.T) {
+	cache := newMetaCache(4)
+	original := &File{ID: "shared", Hits: 1}
+	cache.put(original)
+
+	original.Hits = 99
+	if got := cache.hitCount("shared"); got != 1 {
+		t.Fatalf("cache shares put value: hits=%d", got)
+	}
+	if got := cache.get("shared"); got.Hits != 1 {
+		t.Fatalf("get returned updated hits: %d", got.Hits)
+	} else {
+		got.Hits = 100
+	}
+	if got := cache.hitCount("shared"); got != 1 {
+		t.Fatalf("mutating cache result changed hits: %d", got)
+	}
+	cache.bump("shared", 2)
+	if got := cache.hitCount("shared"); got != 3 {
+		t.Fatalf("bump hits=%d, want 3", got)
+	}
+
+	cache.del("shared")
+	for i := 0; i < 100; i++ {
+		id := fmt.Sprintf("id-%d", i)
+		cache.put(&File{ID: id})
+		cache.del(id)
+	}
+	if len(cache.keys) > cache.max*2 {
+		t.Fatalf("key history grew to %d for cache max %d", len(cache.keys), cache.max)
+	}
+	if len(cache.m) != 0 {
+		t.Fatalf("cache retains %d deleted entries", len(cache.m))
+	}
+	for i := 0; i < 100; i++ {
+		cache.put(&File{ID: fmt.Sprintf("live-%d", i)})
+	}
+	if len(cache.m) > cache.max {
+		t.Fatalf("cache size %d exceeds max %d", len(cache.m), cache.max)
+	}
+}
+
+func TestMetaCacheConcurrentHitUpdates(t *testing.T) {
+	cache := newMetaCache(8)
+	cache.put(&File{ID: "shared", Hits: 1})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 1000; j++ {
+				cache.bump("shared", 1)
+				cache.hitCount("shared")
+			}
+		}()
+	}
+	wg.Wait()
+	if got := cache.hitCount("shared"); got != 8001 {
+		t.Fatalf("hits=%d, want 8001", got)
+	}
+}
