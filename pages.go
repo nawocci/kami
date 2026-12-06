@@ -10,7 +10,7 @@ const viewPage = `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.ID}} — kami</title>
 <meta name="referrer" content="no-referrer">
-<link rel="stylesheet" href="/style.css?v=5">
+<link rel="stylesheet" href="/style.css?v=6">
 </head>
 <body>
 <div class="wrap">
@@ -52,7 +52,7 @@ const errorPage = `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Code}} — kami</title>
 <meta name="referrer" content="no-referrer">
-<link rel="stylesheet" href="/style.css?v=5">
+<link rel="stylesheet" href="/style.css?v=6">
 </head>
 <body>
 <div class="wrap">

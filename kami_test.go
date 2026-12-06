@@ -946,6 +946,24 @@ func TestUploadedTextFileDownloadsViaPut(t *testing.T) {
 	}
 }
 
+func TestPastedCodePreservesWhitespace(t *testing.T) {
+	srv, _ := newTestServer(t, nil)
+	code := "func main() {\n\tif ready {\n\t\tfmt.Println(\"ok\")\n\t}\n}\n"
+	id := createRaw(t, srv, code, "", nil)
+
+	_, _, html := do(t, "GET", srv.URL+"/"+id, nil, map[string]string{"Accept": "text/html"})
+	for _, line := range []string{"func main() {", "\tif ready {", "\t\tfmt.Println(", "\t}", "}\n"} {
+		if !strings.Contains(html, line) {
+			t.Fatalf("viewer lost whitespace sequence %q in %q", line, html)
+		}
+	}
+
+	_, _, raw := do(t, "GET", srv.URL+"/"+id, nil, map[string]string{"Accept": "*/*"})
+	if raw != code {
+		t.Fatalf("raw code changed: got %q, want %q", raw, code)
+	}
+}
+
 func TestPastedTextRendersInline(t *testing.T) {
 	srv, _ := newTestServer(t, nil)
 
