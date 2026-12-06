@@ -316,6 +316,18 @@ $ sudo install -m644 kami.service /etc/systemd/system/
 $ sudo systemctl enable --now kami
 ```
 
+
+### Docker Compose
+
+Build and run kami with persistent storage:
+
+```console
+$ docker compose up -d --build
+$ curl http://localhost:8080/healthz
+ok used=0 quota=21474836480
+```
+
+The `kami-data` volume stores the SQLite database, blobs, and optional ACME certificates. Stop the service with `docker compose down`; the volume is retained until explicitly removed with `docker compose down -v`.
 Set `-domain` and open `:80` and `:443`. Certs are fetched and renewed in
 process; there is nothing to schedule. If you would rather terminate TLS at
 Caddy or nginx, leave `-domain` empty, listen on `127.0.0.1:8080`, and pass

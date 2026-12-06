@@ -1,6 +1,6 @@
 module github.com/nawo/kami
 
-go 1.27.4
+go 1.27.3
 
 require (
 	golang.org/x/crypto v0.60.0

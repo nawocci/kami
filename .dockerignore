@@ -1,0 +1,9 @@
+.git
+.gitignore
+.data
+data
+kami
+*.db
+*.db-shm
+*.db-wal
+/tmp
