@@ -1,8 +1,7 @@
 services:
   kami:
-    build:
-      context: .
-    image: kami:local
+    build: .
+    image: ghcr.io/nawocci/kami:latest
     restart: unless-stopped
     ports:
       - "8080:8080"
